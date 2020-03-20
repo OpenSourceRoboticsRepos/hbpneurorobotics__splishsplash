@@ -8,6 +8,8 @@ project(SPlishSPlasH)
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/CMake" ${CMAKE_MODULE_PATH})
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 include(Common)
 if (NOT WIN32)
 	message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")

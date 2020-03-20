@@ -1,5 +1,6 @@
 include(${PROJECT_SOURCE_DIR}/GUI/OpenGL/CMakeLists.txt)
 include(${PROJECT_SOURCE_DIR}/GUI/TweakBar/CMakeLists.txt)
+include(${PROJECT_SOURCE_DIR}/Simulator/GazeboWrapper/CMakeLists.txt)
 
 set(SIMULATION_LINK_LIBRARIES Utilities AntTweakBar glew SPlisHSPlasH ${PBD_LIBRARIES}	PBD_includes)
 set(SIMULATION_DEPENDENCIES Utilities AntTweakBar glew SPlisHSPlasH Ext_PBD CopySPlisHSPlasHShaders CopyPBDShaders)
