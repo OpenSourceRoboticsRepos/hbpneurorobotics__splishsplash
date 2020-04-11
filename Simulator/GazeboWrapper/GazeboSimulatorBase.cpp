@@ -492,7 +492,7 @@ void GazeboSimulatorBase::updateBoundaryForces(const std::map<SPH::StaticRigidBo
 			const ignition::math::Vector3d gazeboTorque = ignition::math::Vector3d(torque[0], torque[1], torque[2]);
 			gazeboRigidBody->GetLink()->AddForceAtRelativePosition(gazeboForce, ignition::math::Vector3d(0.0, 0.0, 0.0));
 			//gazeboRigidBody->GetLink()->AddForce(gazeboForce);
-			gazeboRigidBody->GetLink()->AddTorque(gazeboTorque);
+			//gazeboRigidBody->GetLink()->AddTorque(gazeboTorque);
 			bm->clearForceAndTorque();
 		}
 	}
