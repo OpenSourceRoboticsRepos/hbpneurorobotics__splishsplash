@@ -131,9 +131,9 @@ void FluidSimulator::Init()
 	initBoundaryData();
 }
 
-void FluidSimulator::Load(physics::WorldPtr parent, sdf::ElementPtr sdf)
+void FluidSimulator::Load(physics::ModelPtr parent, sdf::ElementPtr sdf)
 {
-	this->world = parent;
+	this->world = parent->GetWorld();
 	this->fluidPluginSdf = sdf;
 	this->connections.push_back(event::Events::ConnectWorldUpdateEnd(
 		boost::bind(&FluidSimulator::RunStep, this)));
@@ -399,4 +399,4 @@ void FluidSimulator::initBoundaryData()
 #endif
 }
 
-GZ_REGISTER_WORLD_PLUGIN(FluidSimulator)
+GZ_REGISTER_MODEL_PLUGIN(FluidSimulator)

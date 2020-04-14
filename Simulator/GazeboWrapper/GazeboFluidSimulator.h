@@ -39,7 +39,7 @@ namespace gazebo
 {
 
 /// \brief FluidSimulator class
-class GAZEBO_VISIBLE FluidSimulator : public WorldPlugin
+class GAZEBO_VISIBLE FluidSimulator : public ModelPlugin
 {
   /// \brief Constructor
 public:
@@ -59,7 +59,7 @@ public:
 
   /// \brief Load plugin
 protected:
-  void Load(physics::WorldPtr parent, sdf::ElementPtr sdf);
+  void Load(physics::ModelPtr parent, sdf::ElementPtr sdf);
   void initBoundaryData();
   void reset();
   void loadObj(const std::string &filename, SPH::TriangleMesh &geo, const Vector3r &scale);
