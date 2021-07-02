@@ -134,6 +134,7 @@ set(ELASTICITY_SOURCE_FILES
 	
 set(UTILS_HEADER_FILES
 	Utilities/AVX_math.h
+	Utilities/DebugTools.h
 	Utilities/MathFunctions.h
 	Utilities/GaussQuadrature.h
 	Utilities/MatrixFreeSolver.h
@@ -149,6 +150,7 @@ set(UTILS_HEADER_FILES
 	)
 	
 set(UTILS_SOURCE_FILES
+	Utilities/DebugTools.cpp
 	Utilities/MathFunctions.cpp
 	Utilities/GaussQuadrature.cpp
 	Utilities/PoissonDiskSampling.cpp
@@ -160,6 +162,17 @@ set(UTILS_SOURCE_FILES
 	Utilities/SimpleQuadrature.cpp
 	Utilities/WindingNumbers.cpp
 	)	
+	
+if (USE_THIRD_PARTY_METHODS)
+	list(APPEND SURFACETENSION_HEADER_FILES 
+		SurfaceTension/SurfaceTension_ZorillaRitter2020_haltonVec323.h
+		SurfaceTension/SurfaceTension_ZorillaRitter2020.h
+	)
+	
+	list(APPEND SURFACETENSION_SOURCE_FILES
+		SurfaceTension/SurfaceTension_ZorillaRitter2020.cpp
+	)
+endif()
 	
 add_library(SPlisHSPlasH
 	Common.h
@@ -185,6 +198,7 @@ add_library(SPlisHSPlasH
 	FluidModel.cpp
 	FluidModel.h
 	RigidBodyObject.h
+	NonPressureForceRegistration.cpp
 	SPHKernels.cpp
 	SPHKernels.h
 	StaticRigidBody.h
@@ -250,6 +264,8 @@ target_include_directories(SPlisHSPlasH PUBLIC
 	${GENERICPARAMETERS_INCLUDE_DIR}
 	${DISCREGRID_INCLUDE_DIR}
 )
+
+set_property(TARGET SPlisHSPlasH PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_link_libraries(SPlisHSPlasH
 	PUBLIC Utilities tinyexpr

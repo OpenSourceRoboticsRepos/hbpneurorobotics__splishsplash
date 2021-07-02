@@ -1,5 +1,6 @@
 #include "SimulatorBase.h"
 #include "SPlisHSPlasH/Utilities/SceneLoader.h"
+#include "SceneConfiguration.h"
 #include "Utilities/FileSystem.h"
 #include "SPlisHSPlasH/TimeManager.h"
 #include "Utilities/PartioReaderWriter.h"
@@ -23,6 +24,7 @@
 #include "Utilities/BinaryFileReaderWriter.h"
 #include "PositionBasedDynamicsWrapper/PBDBoundarySimulator.h"
 #include "StaticBoundarySimulator.h"
+#include "Exporter/ExporterBase.h"
 
 INIT_LOGGING
 INIT_TIMING
@@ -37,10 +39,6 @@ int SimulatorBase::PAUSE = -1;
 int SimulatorBase::PAUSE_AT = -1;
 int SimulatorBase::STOP_AT = -1;
 int SimulatorBase::NUM_STEPS_PER_RENDER = -1;
-int SimulatorBase::PARTIO_EXPORT = -1;
-int SimulatorBase::VTK_EXPORT = -1;
-int SimulatorBase::RB_VTK_EXPORT = -1;
-int SimulatorBase::RB_EXPORT = -1;
 int SimulatorBase::DATA_EXPORT_FPS = -1;
 int SimulatorBase::PARTICLE_EXPORT_ATTRIBUTES = -1;
 int SimulatorBase::STATE_EXPORT = -1;
@@ -61,15 +59,12 @@ SimulatorBase::SimulatorBase()
 	m_gui = nullptr;
 	m_isStaticScene = true;
 	m_numberOfStepsPerRenderUpdate = 4;
-	m_sceneFile = "";
 	m_renderWalls = 4;
 	m_doPause = true;
 	m_pauseAt = -1.0;
 	m_stopAt = -1.0;
 	m_useParticleCaching = true;
 	m_useGUI = true;
-	m_enablePartioExport = false;
-	m_enableVTKExport = false;
 	m_enableRigidBodyVTKExport = false;
 	m_enableRigidBodyExport = false;
 	m_enableStateExport = false;
@@ -86,6 +81,7 @@ SimulatorBase::SimulatorBase()
 	m_renderMinValue.resize(1, 0.0);
 	m_renderMaxValue.resize(1, 5.0);
 	m_particleAttributes = "velocity";
+	m_timeStepCB = nullptr;
 #ifdef DL_OUTPUT
 	m_nextTiming = 1.0;
 #endif
@@ -100,6 +96,7 @@ SimulatorBase::~SimulatorBase()
 	Utilities::Counting::printCounterSums();
 
 	delete m_boundarySimulator;
+	cleanupExporters();
 }
 
 void SimulatorBase::initParameters()
@@ -134,22 +131,6 @@ void SimulatorBase::initParameters()
 	enumParam->addEnumValue("Geometry (all)", ENUM_WALLS_GEOMETRY_ALL);
 	enumParam->addEnumValue("Geometry (no walls)", ENUM_WALLS_GEOMETRY_NO_WALLS);
 
-	PARTIO_EXPORT = createBoolParameter("enablePartioExport", "Partio export", &m_enablePartioExport);
-	setGroup(PARTIO_EXPORT, "Export");
-	setDescription(PARTIO_EXPORT, "Enable/disable partio export.");
-
-	RB_EXPORT = createBoolParameter("enableRigidBodyExport", "Rigid body export", &m_enableRigidBodyExport);
-	setGroup(RB_EXPORT, "Export");
-	setDescription(RB_EXPORT, "Enable/disable rigid body export.");
-
-	VTK_EXPORT = createBoolParameter("enableVTKExport", "VTK export", &m_enableVTKExport);
-	setGroup(VTK_EXPORT, "Export");
-	setDescription(VTK_EXPORT, "Enable/disable VTK export.");
-
-	RB_VTK_EXPORT = createBoolParameter("enableRigidBodyVTKExport", "Rigid body VTK export", &m_enableRigidBodyVTKExport);
-	setGroup(RB_VTK_EXPORT, "Export");
-	setDescription(RB_VTK_EXPORT, "Enable/disable rigid body VTK export.");
-
 	DATA_EXPORT_FPS = createNumericParameter("dataExportFPS", "Export FPS", &m_framesPerSecond);
 	setGroup(DATA_EXPORT_FPS, "Export");
 	setDescription(DATA_EXPORT_FPS, "Frame rate of partio, vtk and rigid body export.");
@@ -162,11 +143,28 @@ void SimulatorBase::initParameters()
 	setGroup(STATE_EXPORT_FPS, "Export");
 	setDescription(STATE_EXPORT_FPS, "Frame rate of simulation state export.");
 
-
 	PARTICLE_EXPORT_ATTRIBUTES = createStringParameter("particleAttributes", "Export attributes", &m_particleAttributes);
 	getParameter(PARTICLE_EXPORT_ATTRIBUTES)->setReadOnly(true);
 	setGroup(PARTICLE_EXPORT_ATTRIBUTES, "Export");
 	setDescription(PARTICLE_EXPORT_ATTRIBUTES, "Attributes that are exported in the partio files (except id and position).");
+
+	for (size_t i = 0; i < m_particleExporters.size(); i++)
+	{
+		m_particleExporters[i].m_id = createBoolParameter(m_particleExporters[i].m_key, m_particleExporters[i].m_name, 
+			[i,this]() -> bool { return m_particleExporters[i].m_exporter->getActive(); },
+			[i,this](bool active) { m_particleExporters[i].m_exporter->setActive(active); });
+		setGroup(m_particleExporters[i].m_id, "Export");
+		setDescription(m_particleExporters[i].m_id, m_particleExporters[i].m_description);
+	}
+
+	for (size_t i = 0; i < m_rbExporters.size(); i++)
+	{
+		m_rbExporters[i].m_id = createBoolParameter(m_rbExporters[i].m_key, m_rbExporters[i].m_name,
+			[i, this]() -> bool { return m_rbExporters[i].m_exporter->getActive(); },
+			[i, this](bool active) { m_rbExporters[i].m_exporter->setActive(active); });
+		setGroup(m_rbExporters[i].m_id, "Export");
+		setDescription(m_rbExporters[i].m_id, m_rbExporters[i].m_description);
+	}
 }
 
 void SimulatorBase::run()
@@ -176,17 +174,28 @@ void SimulatorBase::run()
 	cleanup();
 }
 
+void SimulatorBase::init(std::vector<std::string> argv, const std::string &windowName)
+{
+	m_argc = static_cast<int>(argv.size());
+	m_argv_vec.clear();
+	m_argv_vec.reserve(argv.size());
+	for (auto & a : argv)
+		m_argv_vec.push_back(&a[0]);
+
+	m_argv = m_argv_vec.data();
+	init(m_argc, m_argv, windowName);
+}
+
 void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 {
 	m_argc = argc;
 	m_argv = argv;
 	m_windowName = windowName;
 
+	createExporters();
+
 	initParameters();
 	m_exePath = FileSystem::getProgramPath();
-	m_dataPath = std::string(SPH_DATA_PATH);
-	if (FileSystem::isRelativePath(m_dataPath))
-		m_dataPath = FileSystem::normalizePath(getExePath() + "/" + m_dataPath);
 	setUseParticleCaching(true);
 
 	try
@@ -198,12 +207,19 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 
 		options.add_options()
 			("h,help", "Print help")
+			("v,version", "Print version")
 			("no-cache", "Disable caching of boundary samples/maps.")
 			("state-file", "State file (state_<time>.bin) that should be loaded.", cxxopts::value<std::string>())
-			("data-path", "Path of the data directory.", cxxopts::value<std::string>())
 			("output-dir", "Output directory for log file and partio files.", cxxopts::value<std::string>())
-			("no-initial-pause", "Disable caching of boundary samples/maps.")
+			("no-initial-pause", "Disable initial pause when starting the simulation.")
 			("no-gui", "Disable GUI.")
+			("stopAt", "Sets or overwrites the stopAt parameter of the scene.", cxxopts::value<Real>())
+			("param", "Sets or overwrites a parameter of the scene.\n\n" 
+					  "- Setting a fluid parameter:\n\t<fluid-id>:<parameter-name>:<value>\n"
+					  "- Example: --param Fluid:viscosity:0.01\n\n"
+					  "- Setting a configuration parameter:\n\t<parameter-name>:<value>\n"
+					  "- Example: --param cflMethod:1\n"
+					  , cxxopts::value<std::string>())
 			;
 
 		options.add_options("invisible")
@@ -218,6 +234,12 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 			exit(0);
 		}
 
+		if (result.count("version"))
+		{
+			std::cout << SPLISHSPLASH_VERSION << std::endl;
+			exit(0);
+		}
+
 		if (result.count("no-cache"))
 		{
 			setUseParticleCaching(false);
@@ -228,32 +250,52 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 			setUseGUI(false);
 		}
 
-		if (result.count("data-path"))
+		if (result.count("stopAt"))
 		{
-			m_dataPath = result["data-path"].as<std::string>();
+			m_stopAt = result["stopAt"].as<Real>();
 		}
 
-		m_sceneFile = getDataPath() + "/Scenes/DoubleDamBreak.json";
+		if (result.count("param"))
+		{
+			const string paramStr = result["param"].as<std::string>();
+			Utilities::StringTools::tokenize(paramStr, m_paramTokens, ":");
+
+			// add third element to get a unified method for all parameters
+			if (m_paramTokens.size() == 2)
+				m_paramTokens.insert(m_paramTokens.begin(), "config");
+			if (m_paramTokens.size() != 3)
+			{
+				LOG_ERR << "--param has wrong syntax!";
+				LOG_ERR << "Example 1: --param Fluid:viscosity:0.01";
+				LOG_ERR << "Example 2: --param cflMethod:1";
+				exit(1);
+			}
+		}
+
+		std::string sceneFile = "";
 
 		if (result.count("scene-file"))
 		{
-			m_sceneFile = result["scene-file"].as<std::string>();
-			if (FileSystem::isRelativePath(m_sceneFile))
-				m_sceneFile = FileSystem::normalizePath(m_exePath + "/" + m_sceneFile);
+			sceneFile = result["scene-file"].as<std::string>();
+			if (FileSystem::isRelativePath(sceneFile))
+				sceneFile = FileSystem::normalizePath(m_exePath + "/" + sceneFile);
 		}
 #ifdef WIN32
 		else
 		{
-			std::string scenePath = FileSystem::normalizePath(m_dataPath + "/Scenes/");
+			std::string scenePath = FileSystem::normalizePath(m_exePath + "/../data/Scenes/");
+			if (!FileSystem::isDirectory(scenePath))
+				scenePath = m_exePath;
 			std::replace(scenePath.begin(), scenePath.end(), '/', '\\');
-			m_sceneFile = FileSystem::fileDialog(0, scenePath.c_str(), "*.json");
+			sceneFile = FileSystem::fileDialog(0, scenePath.c_str(), "*.json");
 
-			if (m_sceneFile == "")
+			if (sceneFile == "")
 				exit(0);
 		}
 #endif
+		SceneConfiguration::getCurrent()->setSceneFile(sceneFile);
 
-		m_outputPath = FileSystem::normalizePath(getExePath() + "/output/" + FileSystem::getFileName(m_sceneFile));
+		m_outputPath = FileSystem::normalizePath(getExePath() + "/output/" + FileSystem::getFileName(sceneFile));
 		if (result.count("output-dir"))
 		{
 			m_outputPath = result["output-dir"].as<std::string>();
@@ -283,10 +325,11 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 	FileSystem::makeDirs(logPath);
 	Utilities::logger.addSink(unique_ptr<Utilities::FileSink>(new Utilities::FileSink(Utilities::LogLevel::DEBUG, logPath + "/SPH_log.txt")));
 
-	LOG_DEBUG << "Git refspec: " << GIT_REFSPEC;
-	LOG_DEBUG << "Git SHA1:    " << GIT_SHA1;
-	LOG_DEBUG << "Git status:  " << GIT_LOCAL_STATUS;
-	LOG_DEBUG << "Host name:   " << SystemInfo::getHostName();
+	LOG_INFO  << "SPlisHSPlasH version: " << SPLISHSPLASH_VERSION;
+	LOG_DEBUG << "Git refspec:          " << GIT_REFSPEC;
+	LOG_DEBUG << "Git SHA1:             " << GIT_SHA1;
+	LOG_DEBUG << "Git status:           " << GIT_LOCAL_STATUS;
+	LOG_DEBUG << "Host name:            " << SystemInfo::getHostName();
 
 	if (!getUseParticleCaching())
 		LOG_INFO << "Boundary cache disabled.";
@@ -296,8 +339,10 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 	// read scene
 	//////////////////////////////////////////////////////////////////////////
 	m_sceneLoader = std::unique_ptr<SceneLoader>(new SceneLoader());
-	if (m_sceneFile != "")
-		m_sceneLoader->readScene(m_sceneFile.c_str(), m_scene);
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+	if (sceneFile != "")
+		m_sceneLoader->readScene(sceneFile.c_str(), scene);
 	else
 		return;
 
@@ -305,9 +350,9 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 	// init boundary simulation
 	//////////////////////////////////////////////////////////////////////////
 	m_isStaticScene = true;
-	for (unsigned int i = 0; i < m_scene.boundaryModels.size(); i++)
+	for (unsigned int i = 0; i < scene.boundaryModels.size(); i++)
 	{
-		if (m_scene.boundaryModels[i]->dynamic)
+		if (scene.boundaryModels[i]->dynamic)
 		{
 			m_isStaticScene = false;
 			break;
@@ -323,43 +368,48 @@ void SimulatorBase::init(int argc, char **argv, const std::string &windowName)
 		LOG_INFO << "Initialize dynamic boundary simulation";
 		m_boundarySimulator = new PBDBoundarySimulator(this);
 	}
+
+	initExporters();
 }
 
 void SimulatorBase::initSimulation()
 {
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+
 #ifdef DL_OUTPUT
 		// copy scene files in output so that the simulation can be reproduced
 	std::string sceneFilePath = FileSystem::normalizePath(m_outputPath + "/scene");
 	FileSystem::makeDirs(sceneFilePath);
-	FileSystem::copyFile(m_sceneFile, sceneFilePath + "/" + FileSystem::getFileNameWithExt(m_sceneFile));
+	FileSystem::copyFile(sceneFile, sceneFilePath + "/" + FileSystem::getFileNameWithExt(sceneFile));
 
 	std::string modelsFilePath = FileSystem::normalizePath(m_outputPath + "/models");
 	FileSystem::makeDirs(modelsFilePath);
-	for (unsigned int i = 0; i < m_scene.boundaryModels.size(); i++)
+	for (unsigned int i = 0; i < scene.boundaryModels.size(); i++)
 	{
-		std::string meshFileName = m_scene.boundaryModels[i]->meshFile;
+		std::string meshFileName = scene.boundaryModels[i]->meshFile;
 		if (meshFileName != "")
 		{
 			if (FileSystem::isRelativePath(meshFileName))
-				meshFileName = FileSystem::normalizePath(FileSystem::getFilePath(m_sceneFile) + "/" + meshFileName);
+				meshFileName = FileSystem::normalizePath(FileSystem::getFilePath(sceneFile) + "/" + meshFileName);
 			FileSystem::copyFile(meshFileName, modelsFilePath + "/" + FileSystem::getFileNameWithExt(meshFileName));
 		}
-		std::string mapFileName = m_scene.boundaryModels[i]->mapFile;
+		std::string mapFileName = scene.boundaryModels[i]->mapFile;
 		if (mapFileName != "")
 		{
 			if (FileSystem::isRelativePath(mapFileName))
-				mapFileName = FileSystem::normalizePath(FileSystem::getFilePath(m_sceneFile) + "/" + mapFileName);
-			FileSystem::copyFile(m_scene.boundaryModels[i]->mapFile, modelsFilePath + "/" + FileSystem::getFileNameWithExt(m_scene.boundaryModels[i]->mapFile));
+				mapFileName = FileSystem::normalizePath(FileSystem::getFilePath(sceneFile) + "/" + mapFileName);
+			FileSystem::copyFile(scene.boundaryModels[i]->mapFile, modelsFilePath + "/" + FileSystem::getFileNameWithExt(scene.boundaryModels[i]->mapFile));
 		}
 	}
 
-	for (unsigned int i = 0; i < m_scene.fluidModels.size(); i++)
+	for (unsigned int i = 0; i < scene.fluidModels.size(); i++)
 	{
-		std::string samplesFileName = m_scene.fluidModels[i]->samplesFile;
+		std::string samplesFileName = scene.fluidModels[i]->samplesFile;
 		if (samplesFileName != "")
 		{
 			if (FileSystem::isRelativePath(samplesFileName))
-				samplesFileName = FileSystem::normalizePath(FileSystem::getFilePath(m_sceneFile) + "/" + samplesFileName);
+				samplesFileName = FileSystem::normalizePath(FileSystem::getFilePath(sceneFile) + "/" + samplesFileName);
 			FileSystem::copyFile(samplesFileName, modelsFilePath + "/" + FileSystem::getFileNameWithExt(samplesFileName));
 		}
 	}
@@ -370,9 +420,13 @@ void SimulatorBase::initSimulation()
 	#endif
 
 	Simulation *sim = Simulation::getCurrent();
-	sim->init(getScene().particleRadius, getScene().sim2D);
+	sim->init(scene.particleRadius, scene.sim2D);
 
 	buildModel();
+
+#ifdef USE_DEBUG_TOOLS
+	sim->createDebugTools();
+#endif
 
 	if (sim->getBoundaryHandlingMethod() == BoundaryHandlingMethods::Akinci2012)
 	{
@@ -395,26 +449,35 @@ void SimulatorBase::initSimulation()
 		{
 			FluidModel *model = sim->getFluidModel(i);
 			const std::string &key = model->getId();
-			model->setDragMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject(model->getId(), (ParameterObject*)model->getDragBase()); });
-			model->setSurfaceMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject(model->getId(), (ParameterObject*)model->getSurfaceTensionBase()); });
-			model->setViscosityMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject(model->getId(), (ParameterObject*)model->getViscosityBase()); });
-			model->setVorticityMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject(model->getId(), (ParameterObject*)model->getVorticityBase()); });
-			model->setElasticityMethodChangedCallback([this, model]() { reset(); m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject(model->getId(), (ParameterObject*)model->getElasticityBase()); });
+			model->setDragMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readMaterialParameterObject(model->getId(), (ParameterObject*)model->getDragBase()); });
+			model->setSurfaceMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readMaterialParameterObject(model->getId(), (ParameterObject*)model->getSurfaceTensionBase()); });
+			model->setViscosityMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readMaterialParameterObject(model->getId(), (ParameterObject*)model->getViscosityBase()); });
+			model->setVorticityMethodChangedCallback([this, model]() { m_gui->initSimulationParameterGUI(); getSceneLoader()->readMaterialParameterObject(model->getId(), (ParameterObject*)model->getVorticityBase()); });
+			model->setElasticityMethodChangedCallback([this, model]() { reset(); m_gui->initSimulationParameterGUI(); getSceneLoader()->readMaterialParameterObject(model->getId(), (ParameterObject*)model->getElasticityBase()); });
 		}
 
 		m_gui->initSimulationParameterGUI();
-		Simulation::getCurrent()->setSimulationMethodChangedCallback([this]() { reset(); m_gui->initSimulationParameterGUI(); getSceneLoader()->readParameterObject("Configuration", Simulation::getCurrent()->getTimeStep()); });
+		Simulation::getCurrent()->setSimulationMethodChangedCallback([this]() { 
+			reset(); 
+			m_gui->initSimulationParameterGUI(); 
+			getSceneLoader()->readParameterObject("Configuration", Simulation::getCurrent()->getTimeStep()); 
+#ifdef USE_DEBUG_TOOLS
+			getSceneLoader()->readParameterObject("Configuration", Simulation::getCurrent()->getDebugTools());
+#endif
+			});
 	}
 	readParameters();
-
-	m_boundarySimulator->initBoundaryData();
-
-	if (getStateFile() != "")
-		loadState(getStateFile());
+	setCommandLineParameter();
+	updateScalarField();
 }
 
 void SimulatorBase::runSimulation()
 {
+	m_boundarySimulator->initBoundaryData();
+
+	if (getStateFile() != "")
+		loadState(getStateFile());
+
 	if (!m_useGUI)
 	{
 		const Real stopAt = getValue<Real>(SimulatorBase::STOP_AT);
@@ -437,29 +500,10 @@ void SimulatorBase::runSimulation()
 
 void SimulatorBase::cleanup()
 {
-	for (unsigned int i = 0; i < m_scene.boundaryModels.size(); i++)
-		delete m_scene.boundaryModels[i];
-	m_scene.boundaryModels.clear();
-
-	for (unsigned int i = 0; i < m_scene.fluidModels.size(); i++)
-		delete m_scene.fluidModels[i];
-	m_scene.fluidModels.clear();
-
-	for (unsigned int i = 0; i < m_scene.fluidBlocks.size(); i++)
-		delete m_scene.fluidBlocks[i];
-	m_scene.fluidBlocks.clear();
-
-	for (unsigned int i = 0; i < m_scene.emitters.size(); i++)
-		delete m_scene.emitters[i];
-	m_scene.emitters.clear();
-
-	for (unsigned int i = 0; i < m_scene.animatedFields.size(); i++)
-		delete m_scene.animatedFields[i];
-	m_scene.animatedFields.clear();
-
 	if (m_useGUI)
 		m_gui->cleanup();
 
+	delete SceneConfiguration::getCurrent();
 	delete Simulation::getCurrent();
 }
 
@@ -468,31 +512,166 @@ void SimulatorBase::readParameters()
 	m_sceneLoader->readParameterObject("Configuration", this);
 	m_sceneLoader->readParameterObject("Configuration", Simulation::getCurrent());
 	m_sceneLoader->readParameterObject("Configuration", Simulation::getCurrent()->getTimeStep());
+#ifdef USE_DEBUG_TOOLS
+	m_sceneLoader->readParameterObject("Configuration", Simulation::getCurrent()->getDebugTools());
+#endif
 
 	Simulation *sim = Simulation::getCurrent();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 	for (unsigned int i = 0; i < sim->numberOfFluidModels(); i++)
 	{
 		FluidModel *model = sim->getFluidModel(i);
 		const std::string &key = model->getId();
-		m_sceneLoader->readParameterObject(model->getId(), model);
-		m_sceneLoader->readParameterObject(key, (ParameterObject*) model->getDragBase());
-		m_sceneLoader->readParameterObject(key, (ParameterObject*) model->getSurfaceTensionBase());
-		m_sceneLoader->readParameterObject(key, (ParameterObject*) model->getViscosityBase());
-		m_sceneLoader->readParameterObject(key, (ParameterObject*) model->getVorticityBase());
-		m_sceneLoader->readParameterObject(key, (ParameterObject*) model->getElasticityBase());
+		m_sceneLoader->readMaterialParameterObject(key, model);
+		m_sceneLoader->readMaterialParameterObject(key, (ParameterObject*) model->getDragBase());
+		m_sceneLoader->readMaterialParameterObject(key, (ParameterObject*) model->getSurfaceTensionBase());
+		m_sceneLoader->readMaterialParameterObject(key, (ParameterObject*) model->getViscosityBase());
+		m_sceneLoader->readMaterialParameterObject(key, (ParameterObject*) model->getVorticityBase());
+		m_sceneLoader->readMaterialParameterObject(key, (ParameterObject*) model->getElasticityBase());
 
-		SceneLoader::ColoringData colorData = m_sceneLoader->readColoringInfo(key);
-		setColorField(i, colorData.colorField);
-		setColorMapType(i, colorData.colorMapType);
-		setRenderMinValue(i, colorData.minVal);
-		setRenderMaxValue(i, colorData.maxVal);
+		for (auto material : scene.materials)
+		{
+			if (material->id == key)
+			{
+				setColorField(i, material->colorField);
+				setColorMapType(i, material->colorMapType);
+				setRenderMinValue(i, material->minVal);
+				setRenderMaxValue(i, material->maxVal);
+			}
+		}
 	}
+}
+
+void SimulatorBase::setCommandLineParameter()
+{
+	Simulation *sim = Simulation::getCurrent();
+	if (m_paramTokens.size() != 3)
+		return;
+
+	setCommandLineParameter((ParameterObject*)sim);
+	setCommandLineParameter((ParameterObject*)sim->getTimeStep());
+#ifdef USE_DEBUG_TOOLS
+	setCommandLineParameter((ParameterObject*)sim->getDebugTools());
+#endif
+	
+	for (unsigned int i = 0; i < sim->numberOfFluidModels(); i++)
+	{
+		FluidModel *model = sim->getFluidModel(i);
+		const std::string &key = model->getId();
+		
+		if (m_paramTokens[0] == key)
+		{			
+			setCommandLineParameter((ParameterObject*)model);
+ 			setCommandLineParameter((ParameterObject*)model->getDragBase());
+ 			setCommandLineParameter((ParameterObject*)model->getSurfaceTensionBase());
+			setCommandLineParameter((ParameterObject*)model->getViscosityBase());
+ 			setCommandLineParameter((ParameterObject*)model->getVorticityBase());
+ 			setCommandLineParameter((ParameterObject*)model->getElasticityBase());
+		}
+	}
+}
+
+void SimulatorBase::setCommandLineParameter(GenParam::ParameterObject *paramObj)
+{
+	if (paramObj == nullptr)
+		return;
+
+	const unsigned int numParams = paramObj->numParameters();
+	for (unsigned int j = 0; j < numParams; j++)
+	{
+		ParameterBase *paramBase = paramObj->getParameter(j);
+		if (m_paramTokens[1] == paramBase->getName())
+		{
+			if (paramBase->getType() == RealParameterType)
+			{
+				const Real val = stof(m_paramTokens[2]);
+				static_cast<NumericParameter<Real>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::UINT32)
+			{
+				const unsigned int val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<unsigned int>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::UINT16)
+			{
+				const unsigned short val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<unsigned short>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::UINT8)
+			{
+				const unsigned char val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<unsigned char>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::INT32)
+			{
+				const int val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<int>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::INT16)
+			{
+				const short val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<short>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::INT8)
+			{
+				const char val = stoi(m_paramTokens[2]);
+				static_cast<NumericParameter<char>*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::ENUM)
+			{
+				const int val = stoi(m_paramTokens[2]);
+				static_cast<EnumParameter*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == ParameterBase::BOOL)
+			{
+				const bool val = stoi(m_paramTokens[2]);
+				static_cast<BoolParameter*>(paramBase)->setValue(val);
+			}
+			else if (paramBase->getType() == RealVectorParameterType)
+			{
+ 				if (static_cast<VectorParameter<Real>*>(paramBase)->getDim() == 3)
+ 				{
+					vector<string> tokens;
+					Utilities::StringTools::tokenize(m_paramTokens[2], tokens, ",");
+					if (tokens.size() == 3)
+					{
+						Vector3r val(stof(tokens[0]), stof(tokens[1]), stof(tokens[2]));
+						static_cast<VectorParameter<Real>*>(paramBase)->setValue(val.data());
+					}
+ 				}
+			}
+			else if (paramBase->getType() == ParameterBase::STRING)
+			{
+				const std::string val = m_paramTokens[2];
+				static_cast<StringParameter*>(paramBase)->setValue(val);
+			}
+		}
+	}
+}
+
+void SimulatorBase::cleanupExporters()
+{
+	for (size_t i = 0; i < m_particleExporters.size(); i++)
+		delete m_particleExporters[i].m_exporter;
+	m_particleExporters.clear();
+	for (size_t i = 0; i < m_rbExporters.size(); i++)
+		delete m_rbExporters[i].m_exporter;
+	m_rbExporters.clear();
+}
+
+void SimulatorBase::initExporters()
+{
+	for (size_t i = 0; i < m_particleExporters.size(); i++)
+		m_particleExporters[i].m_exporter->init(m_outputPath);
+	for (size_t i = 0; i < m_rbExporters.size(); i++)
+		m_rbExporters[i].m_exporter->init(m_outputPath);
 }
 
 
 void SimulatorBase::buildModel()
 {
-	TimeManager::getCurrent()->setTimeStepSize(m_scene.timeStepSize);
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+	TimeManager::getCurrent()->setTimeStepSize(scene.timeStepSize);
 
 	initFluidData();
 
@@ -525,12 +704,17 @@ void SimulatorBase::reset()
 	Utilities::Counting::reset();
 
 	Simulation::getCurrent()->reset();
+#ifdef USE_DEBUG_TOOLS
+	Simulation::getCurrent()->getDebugTools()->reset();
+#endif
+
 	m_boundarySimulator->reset();
 	if (m_gui)
 		m_gui->reset();
 
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 	if (Simulation::getCurrent()->getValue<int>(Simulation::CFL_METHOD) != Simulation::ENUM_CFL_NONE)
-		TimeManager::getCurrent()->setTimeStepSize(m_scene.timeStepSize);
+		TimeManager::getCurrent()->setTimeStepSize(scene.timeStepSize);
 	m_nextFrameTime = 0.0;
 	m_nextFrameTimeState = 0.0;
 	m_frameCounter = 1;
@@ -539,6 +723,12 @@ void SimulatorBase::reset()
 #ifdef DL_OUTPUT
 	m_nextTiming = 1.0;
 #endif
+	updateScalarField();
+
+	for (size_t i = 0; i < m_particleExporters.size(); i++)
+		m_particleExporters[i].m_exporter->reset();
+	for (size_t i = 0; i < m_rbExporters.size(); i++)
+		m_rbExporters[i].m_exporter->reset();
 }
 
 void SimulatorBase::timeStep()
@@ -583,7 +773,16 @@ void SimulatorBase::timeStep()
 				}
 			}
 		}
+
+#ifdef USE_DEBUG_TOOLS
+		Simulation::getCurrent()->getDebugTools()->step();
+#endif
+
+		if (m_timeStepCB)
+			m_timeStepCB();
 	}
+
+	updateScalarField();
 }
 
 bool SimulatorBase::timeStepNoGUI()
@@ -619,7 +818,64 @@ bool SimulatorBase::timeStepNoGUI()
 			}
 		}
 	}
+
+#ifdef USE_DEBUG_TOOLS
+	Simulation::getCurrent()->getDebugTools()->step();
+#endif
+
+	if (m_timeStepCB)
+		m_timeStepCB();
 	return true;
+}
+
+void SimulatorBase::updateScalarField()
+{
+	Simulation* sim = Simulation::getCurrent();
+	for (unsigned int fluidModelIndex = 0; fluidModelIndex < sim->numberOfFluidModels(); fluidModelIndex++)
+	{
+		FluidModel* model = sim->getFluidModel(fluidModelIndex);
+		// Draw simulation model
+		const unsigned int nParticles = model->numActiveParticles();
+
+		const FieldDescription* field = nullptr;
+		field = &model->getField(getColorField(fluidModelIndex));
+
+		if (field != nullptr)
+		{
+			m_scalarField.resize(model->numActiveParticles());
+			for (unsigned int i = 0u; i < model->numActiveParticles(); i++)
+			{
+				if (field->type == FieldType::Vector3)
+				{
+					Eigen::Map<Vector3r> vec((Real*)field->getFct(i));
+					m_scalarField[i] = static_cast<float>(vec.norm());
+				}
+				else if (field->type == FieldType::Scalar)
+				{
+					m_scalarField[i] = static_cast<float>(*(Real*)field->getFct(i));
+				}
+				else if (field->type == FieldType::UInt)
+				{
+					m_scalarField[i] = static_cast<float>(*(unsigned int*)field->getFct(i));
+				}
+				else if (field->type == FieldType::Matrix3)
+				{
+					Eigen::Map<Matrix3r> m((Real*)field->getFct(i));
+					m_scalarField[i] = static_cast<float>(m.norm());
+				}
+				else if (field->type == FieldType::Vector6)
+				{
+					Eigen::Map<Vector6r> m((Real*)field->getFct(i));
+					m_scalarField[i] = static_cast<float>(m.norm());
+				}
+				else if (field->type == FieldType::Matrix6)
+				{
+					Eigen::Map<Matrix6r> m((Real*)field->getFct(i));
+					m_scalarField[i] = static_cast<float>(m.norm());
+				}
+			}
+		}
+	}
 }
 
 void SimulatorBase::loadObj(const std::string &filename, TriangleMesh &mesh, const Vector3r &scale)
@@ -654,32 +910,53 @@ void SimulatorBase::loadObj(const std::string &filename, TriangleMesh &mesh, con
 	LOG_INFO << "Number of vertices: " << nPoints;
 }
 
+void SimulatorBase::activateExporter(const std::string& exporterName, const bool active)
+{
+	for (auto i = 0; i < m_particleExporters.size(); i++)
+	{
+		if (exporterName == m_particleExporters[i].m_name)
+		{
+			m_particleExporters[i].m_exporter->setActive(active);
+			return;
+		}
+	}
+	for (auto i = 0; i < m_rbExporters.size(); i++)
+	{
+		if (exporterName == m_rbExporters[i].m_name)
+		{
+			m_rbExporters[i].m_exporter->setActive(active);
+			return;
+		}
+	}
+}
 
 void SimulatorBase::initFluidData()
 {
 	LOG_INFO << "Initialize fluid particles";
 
 	Simulation *sim = Simulation::getCurrent();
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 
 	//////////////////////////////////////////////////////////////////////////
 	// Determine number of different fluid IDs
 	//////////////////////////////////////////////////////////////////////////
 	std::map<std::string, unsigned int> fluidIDs;
 	unsigned int index = 0;
-	for (unsigned int i = 0; i < m_scene.fluidBlocks.size(); i++)
+	for (unsigned int i = 0; i < scene.fluidBlocks.size(); i++)
 	{
-		if (fluidIDs.find(m_scene.fluidBlocks[i]->id) == fluidIDs.end())
-			fluidIDs[m_scene.fluidBlocks[i]->id] = index++;
+		if (fluidIDs.find(scene.fluidBlocks[i]->id) == fluidIDs.end())
+			fluidIDs[scene.fluidBlocks[i]->id] = index++;
 	}
-	for (unsigned int i = 0; i < m_scene.fluidModels.size(); i++)
+	for (unsigned int i = 0; i < scene.fluidModels.size(); i++)
 	{
-		if (fluidIDs.find(m_scene.fluidModels[i]->id) == fluidIDs.end())
-			fluidIDs[m_scene.fluidModels[i]->id] = index++;
+		if (fluidIDs.find(scene.fluidModels[i]->id) == fluidIDs.end())
+			fluidIDs[scene.fluidModels[i]->id] = index++;
 	}
-	for (unsigned int i = 0; i < m_scene.emitters.size(); i++)
+	for (unsigned int i = 0; i < scene.emitters.size(); i++)
 	{
-		if (fluidIDs.find(m_scene.emitters[i]->id) == fluidIDs.end())
-			fluidIDs[m_scene.emitters[i]->id] = index++;
+		if (fluidIDs.find(scene.emitters[i]->id) == fluidIDs.end())
+			fluidIDs[scene.emitters[i]->id] = index++;
 	}
 	const unsigned int numberOfFluidModels = static_cast<unsigned int>(fluidIDs.size());
 
@@ -690,23 +967,23 @@ void SimulatorBase::initFluidData()
 
 	createFluidBlocks(fluidIDs, fluidParticles, fluidVelocities);
 
-	std::string base_path = FileSystem::getFilePath(m_sceneFile);
+	std::string base_path = FileSystem::getFilePath(sceneFile);
 
 	const bool useCache = getUseParticleCaching();
-	std::string scene_path = FileSystem::getFilePath(getSceneFile());
+	std::string scene_path = FileSystem::getFilePath(sceneFile);
 	string cachePath = scene_path + "/Cache";
 
 	unsigned int startIndex = 0;
 	unsigned int endIndex = 0;
-	for (unsigned int i = 0; i < m_scene.fluidModels.size(); i++)
+	for (unsigned int i = 0; i < scene.fluidModels.size(); i++)
 	{
-		const unsigned int fluidIndex = fluidIDs[m_scene.fluidModels[i]->id];
+		const unsigned int fluidIndex = fluidIDs[scene.fluidModels[i]->id];
 
 		std::string fileName;
-		if (FileSystem::isRelativePath(m_scene.fluidModels[i]->samplesFile))
-			fileName = base_path + "/" + m_scene.fluidModels[i]->samplesFile;
+		if (FileSystem::isRelativePath(scene.fluidModels[i]->samplesFile))
+			fileName = base_path + "/" + scene.fluidModels[i]->samplesFile;
 		else
-			fileName = m_scene.fluidModels[i]->samplesFile;
+			fileName = scene.fluidModels[i]->samplesFile;
 
 		string ext = FileSystem::getFileExt(fileName);
 		transform(ext.begin(), ext.end(), ext.begin(), ::toupper);
@@ -726,10 +1003,10 @@ void SimulatorBase::initFluidData()
 			std::string mesh_base_path = FileSystem::getFilePath(fileName);
 			std::string mesh_file_name = FileSystem::getFileName(fileName);
 
-			std::string mode = to_string(m_scene.fluidModels[i]->mode);
-			const string scaleStr = real2String(m_scene.fluidModels[i]->scale[0]) + "_" + real2String(m_scene.fluidModels[i]->scale[1]) + "_" + real2String(m_scene.fluidModels[i]->scale[2]);
-			const string resStr = real2String(m_scene.fluidModels[i]->resolutionSDF[0]) + "_" + real2String(m_scene.fluidModels[i]->resolutionSDF[1]) + "_" + real2String(m_scene.fluidModels[i]->resolutionSDF[2]);
-			const string particleFileName = FileSystem::normalizePath(cachePath + "/" + mesh_file_name + "_fluid_" + real2String(m_scene.particleRadius) + "_m" + mode + "_s" + scaleStr + "_r" + resStr + ".bgeo");
+			std::string mode = to_string(scene.fluidModels[i]->mode);
+			const string scaleStr = real2String(scene.fluidModels[i]->scale[0]) + "_" + real2String(scene.fluidModels[i]->scale[1]) + "_" + real2String(scene.fluidModels[i]->scale[2]);
+			const string resStr = to_string(scene.fluidModels[i]->resolutionSDF[0]) + "_" + to_string(scene.fluidModels[i]->resolutionSDF[1]) + "_" + to_string(scene.fluidModels[i]->resolutionSDF[2]);
+			const string particleFileName = FileSystem::normalizePath(cachePath + "/" + mesh_file_name + "_fluid_" + real2String(scene.particleRadius) + "_m" + mode + "_s" + scaleStr + "_r" + resStr + ".bgeo");
 
 			// check MD5 if cache file is available
 			bool foundCacheFile = false;
@@ -739,7 +1016,7 @@ void SimulatorBase::initFluidData()
 
 			if (useCache && foundCacheFile && md5)
 			{
-				PartioReaderWriter::readParticles(particleFileName, m_scene.fluidModels[i]->translation, m_scene.fluidModels[i]->rotation, 1.0, fluidParticles[fluidIndex], fluidVelocities[fluidIndex]);
+				PartioReaderWriter::readParticles(particleFileName, scene.fluidModels[i]->translation, scene.fluidModels[i]->rotation, 1.0, fluidParticles[fluidIndex], fluidVelocities[fluidIndex]);
 				LOG_INFO << "Loaded cached fluid sampling: " << particleFileName;
 			}
 
@@ -748,40 +1025,43 @@ void SimulatorBase::initFluidData()
 				LOG_INFO << "Volume sampling of " << fileName;
 
 				TriangleMesh mesh;
-				loadObj(fileName, mesh, m_scene.fluidModels[i]->scale);
+				loadObj(fileName, mesh, scene.fluidModels[i]->scale);
 
-				bool invert = m_scene.fluidModels[i]->invert;
-				int mode = m_scene.fluidModels[i]->mode;
-				std::array<unsigned int, 3> resolutionSDF = m_scene.fluidModels[i]->resolutionSDF;
+				bool invert = scene.fluidModels[i]->invert;
+				int mode = scene.fluidModels[i]->mode;
+				std::array<unsigned int, 3> resolutionSDF = scene.fluidModels[i]->resolutionSDF;
 
 				LOG_INFO << "SDF resolution: " << resolutionSDF[0] << ", " << resolutionSDF[1] << ", " << resolutionSDF[2];
-					
+
+				const unsigned int size_before_sampling = fluidParticles[fluidIndex].size();
 				START_TIMING("Volume sampling");
 				Utilities::VolumeSampling::sampleMesh(mesh.numVertices(), mesh.getVertices().data(), mesh.numFaces(), mesh.getFaces().data(),
-					m_scene.particleRadius, nullptr, resolutionSDF, invert, mode, fluidParticles[fluidIndex]);
+					scene.particleRadius, nullptr, resolutionSDF, invert, mode, fluidParticles[fluidIndex]);
 				STOP_TIMING_AVG;
+                const unsigned int size_after_sampling = fluidParticles[fluidIndex].size();
 
-				fluidVelocities[fluidIndex].resize(fluidParticles[fluidIndex].size(), m_scene.fluidModels[i]->initialVelocity);
+				fluidVelocities[fluidIndex].resize(fluidParticles[fluidIndex].size(), scene.fluidModels[i]->initialVelocity);
 
 				// Cache sampling
 				if (useCache && (FileSystem::makeDir(cachePath) == 0))
 				{
 					LOG_INFO << "Save particle sampling: " << particleFileName;
-					PartioReaderWriter::writeParticles(particleFileName, (unsigned int)fluidParticles[fluidIndex].size(), fluidParticles[fluidIndex].data(), fluidVelocities[fluidIndex].data(), 0.0);
+					PartioReaderWriter::writeParticles(particleFileName, size_after_sampling-size_before_sampling, &fluidParticles[fluidIndex][size_before_sampling], &fluidVelocities[fluidIndex][size_before_sampling], 0.0);
+                    // PartioReaderWriter::writeParticles(particleFileName, (unsigned int)fluidParticles[fluidIndex].size(), fluidParticles[fluidIndex].data(), fluidVelocities[fluidIndex].data(), 0.0);
 					FileSystem::writeMD5File(fileName, md5FileName);
 				}
 
 				// transform particles
-				for (unsigned int j = 0; j < (unsigned int)fluidParticles[fluidIndex].size(); j++)
-					fluidParticles[fluidIndex][j] = m_scene.fluidModels[i]->rotation * fluidParticles[fluidIndex][j] + m_scene.fluidModels[i]->translation;
+				for (unsigned int j = size_before_sampling; j < size_after_sampling; j++)
+					fluidParticles[fluidIndex][j] = scene.fluidModels[i]->rotation * fluidParticles[fluidIndex][j] + scene.fluidModels[i]->translation;
 			}
 		}
 		else
 		{
-			if (!PartioReaderWriter::readParticles(fileName, m_scene.fluidModels[i]->translation, m_scene.fluidModels[i]->rotation, m_scene.fluidModels[i]->scale[0], fluidParticles[fluidIndex], fluidVelocities[fluidIndex]))
+			if (!PartioReaderWriter::readParticles(fileName, scene.fluidModels[i]->translation, scene.fluidModels[i]->rotation, scene.fluidModels[i]->scale[0], fluidParticles[fluidIndex], fluidVelocities[fluidIndex]))
 				LOG_ERR << "File not found: " << fileName;
 		}
-		Simulation::getCurrent()->setValue(Simulation::PARTICLE_RADIUS, m_scene.particleRadius);
+		Simulation::getCurrent()->setValue(Simulation::PARTICLE_RADIUS, scene.particleRadius);
 	}
 
 	unsigned int nParticles = 0;
@@ -789,8 +1069,12 @@ void SimulatorBase::initFluidData()
 	{
 		const unsigned int index = it->second;
 
-		unsigned int maxEmitterParticles = 1000;
-		m_sceneLoader->readValue(it->first, "maxEmitterParticles", maxEmitterParticles);
+		unsigned int maxEmitterParticles = 10000;
+		for (auto material : scene.materials)
+		{
+			if (material->id == it->first)
+				maxEmitterParticles = material->maxEmitterParticles;
+		}
 		sim->addFluidModel(it->first, (unsigned int)fluidParticles[index].size(), fluidParticles[index].data(), fluidVelocities[index].data(), maxEmitterParticles);
 		nParticles += (unsigned int)fluidParticles[index].size();
 	}
@@ -806,13 +1090,14 @@ void SimulatorBase::initFluidData()
 void SimulatorBase::createEmitters()
 {
 	Simulation *sim = Simulation::getCurrent();
+	Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 
 	//////////////////////////////////////////////////////////////////////////
 	// emitters
 	//////////////////////////////////////////////////////////////////////////
-	for (unsigned int i = 0; i < m_scene.emitters.size(); i++)
+	for (unsigned int i = 0; i < scene.emitters.size(); i++)
 	{
-		SceneLoader::EmitterData *ed = m_scene.emitters[i];
+		SceneLoader::EmitterData *ed = scene.emitters[i];
 
 		FluidModel *model = nullptr;
 		unsigned int j;
@@ -861,27 +1146,28 @@ void SimulatorBase::createEmitters()
 				emitterBoundary->scale[2] = 2 * supportRadius;
 
 			if (ed->type == 0)
-				emitterBoundary->meshFile = FileSystem::normalizePath(getDataPath() + "/models/EmitterBox.obj");
+				emitterBoundary->meshFile = FileSystem::normalizePath(getExePath() + "/resources/emitter_boundary/EmitterBox.obj");
 			else if (ed->type == 1)
-				emitterBoundary->meshFile = FileSystem::normalizePath(getDataPath() + "/models/EmitterCylinder.obj");
-			m_scene.boundaryModels.push_back(emitterBoundary);
+				emitterBoundary->meshFile = FileSystem::normalizePath(getExePath() + "/resources/emitter_boundary/EmitterCylinder.obj");
+			scene.boundaryModels.push_back(emitterBoundary);
 			
 			// reuse particles if they are outside of a bounding box
 			bool emitterReuseParticles = false;
-			m_sceneLoader->readValue(model->getId(), "emitterReuseParticles", emitterReuseParticles);
+			Vector3r emitterBoxMin(-1.0, -1.0, -1.0);
+			Vector3r emitterBoxMax(1.0, 1.0, 1.0);
+			for (auto material : scene.materials)
+			{
+				if (material->id == model->getId())
+				{
+					emitterReuseParticles = material->emitterReuseParticles;
+					emitterBoxMin = material->emitterBoxMin;
+					emitterBoxMax = material->emitterBoxMax;
+				}
+			}
 
 			if (emitterReuseParticles)
-			{
-				// boxMin
-				Vector3r emitterBoxMin(-1.0, -1.0, -1.0);
-				m_sceneLoader->readVector(model->getId(), "emitterBoxMin", emitterBoxMin);
-
-				// boxMax
-				Vector3r emitterBoxMax(1.0, 1.0, 1.0);
-				m_sceneLoader->readVector(model->getId(), "emitterBoxMax", emitterBoxMax);
-
 				model->getEmitterSystem()->enableReuseParticles(emitterBoxMin, emitterBoxMax);
-			}
+
 			emitter->setEmitStartTime(ed->emitStartTime);
 			emitter->setEmitEndTime(ed->emitEndTime);
 		}
@@ -891,13 +1177,14 @@ void SimulatorBase::createEmitters()
 void SimulatorBase::createAnimationFields()
 {
 	Simulation *sim = Simulation::getCurrent();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 
 	//////////////////////////////////////////////////////////////////////////
 	// animation fields
 	//////////////////////////////////////////////////////////////////////////
-	for (unsigned int i = 0; i < m_scene.animatedFields.size(); i++)
+	for (unsigned int i = 0; i < scene.animatedFields.size(); i++)
 	{
-		SceneLoader::AnimationFieldData *data = m_scene.animatedFields[i];
+		SceneLoader::AnimationFieldData *data = scene.animatedFields[i];
 
 		sim->getAnimationFieldSystem()->addAnimationField(
 				data->particleFieldName, 
@@ -914,29 +1201,30 @@ void SimulatorBase::createAnimationFields()
 
 void SimulatorBase::createFluidBlocks(std::map<std::string, unsigned int> &fluidIDs, std::vector<std::vector<Vector3r>> &fluidParticles, std::vector<std::vector<Vector3r>> &fluidVelocities)
 {
-	for (unsigned int i = 0; i < m_scene.fluidBlocks.size(); i++)
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+	for (unsigned int i = 0; i < scene.fluidBlocks.size(); i++)
 	{
-		const unsigned int fluidIndex = fluidIDs[m_scene.fluidBlocks[i]->id];
-		const Real diam = static_cast<Real>(2.0)*m_scene.particleRadius;
+		const unsigned int fluidIndex = fluidIDs[scene.fluidBlocks[i]->id];
+		const Real diam = static_cast<Real>(2.0)*scene.particleRadius;
 
 		Real xshift = diam;
 		Real yshift = diam;
 		const Real eps = static_cast<Real>(1.0e-9);
-		if (m_scene.fluidBlocks[i]->mode == 1)
-			yshift = sqrt(static_cast<Real>(3.0)) * m_scene.particleRadius + eps;
-		else if (m_scene.fluidBlocks[i]->mode == 2)
+		if (scene.fluidBlocks[i]->mode == 1)
+			yshift = sqrt(static_cast<Real>(3.0)) * scene.particleRadius + eps;
+		else if (scene.fluidBlocks[i]->mode == 2)
 		{
 			xshift = sqrt(static_cast<Real>(6.0)) * diam / static_cast<Real>(3.0) + eps;
-			yshift = sqrt(static_cast<Real>(3.0)) * m_scene.particleRadius + eps;
+			yshift = sqrt(static_cast<Real>(3.0)) * scene.particleRadius + eps;
 		}
 
-		Vector3r diff = m_scene.fluidBlocks[i]->box.m_maxX - m_scene.fluidBlocks[i]->box.m_minX;
-		if (m_scene.fluidBlocks[i]->mode == 1)
+		Vector3r diff = scene.fluidBlocks[i]->box.m_maxX - scene.fluidBlocks[i]->box.m_minX;
+		if (scene.fluidBlocks[i]->mode == 1)
 		{
 			diff[0] -= diam;
 			diff[2] -= diam;
 		}
-		else if (m_scene.fluidBlocks[i]->mode == 2)
+		else if (scene.fluidBlocks[i]->mode == 2)
 		{
 			diff[0] -= xshift;
 			diff[2] -= diam;
@@ -946,9 +1234,9 @@ void SimulatorBase::createFluidBlocks(std::map<std::string, unsigned int> &fluid
 		const int stepsY = (int)round(diff[1] / yshift) - 1;
 		int stepsZ = (int)round(diff[2] / diam) - 1;
 
-		Vector3r start = m_scene.fluidBlocks[i]->box.m_minX + static_cast<Real>(2.0)*m_scene.particleRadius*Vector3r::Ones();
+		Vector3r start = scene.fluidBlocks[i]->box.m_minX + static_cast<Real>(2.0)*scene.particleRadius*Vector3r::Ones();
 		fluidParticles[fluidIndex].reserve(fluidParticles[fluidIndex].size() + stepsX*stepsY*stepsZ);
-		fluidVelocities[fluidIndex].resize(fluidVelocities[fluidIndex].size() + stepsX*stepsY*stepsZ, m_scene.fluidBlocks[i]->initialVelocity);
+		fluidVelocities[fluidIndex].resize(fluidVelocities[fluidIndex].size() + stepsX*stepsY*stepsZ, scene.fluidBlocks[i]->initialVelocity);
 
 		if (Simulation::getCurrent()->is2DSimulation())
 		{
@@ -963,16 +1251,16 @@ void SimulatorBase::createFluidBlocks(std::map<std::string, unsigned int> &fluid
 				for (int l = 0; l < stepsZ; l++)
 				{
 					Vector3r currPos = Vector3r(j*xshift, k*yshift, l*diam) + start;
-					if (m_scene.fluidBlocks[i]->mode == 1)
+					if (scene.fluidBlocks[i]->mode == 1)
 					{
 						if (k % 2 == 0)
-							currPos += Vector3r(0, 0, m_scene.particleRadius);
+							currPos += Vector3r(0, 0, scene.particleRadius);
 						else
-							currPos += Vector3r(m_scene.particleRadius, 0, 0);
+							currPos += Vector3r(scene.particleRadius, 0, 0);
 					}
-					else if (m_scene.fluidBlocks[i]->mode == 2)
+					else if (scene.fluidBlocks[i]->mode == 2)
 					{
-						currPos += Vector3r(0, 0, m_scene.particleRadius);
+						currPos += Vector3r(0, 0, scene.particleRadius);
 
 						Vector3r shift_vec(0, 0, 0);
 						if ((j % 2) && !Simulation::getCurrent()->is2DSimulation())
@@ -1046,508 +1334,19 @@ void SimulatorBase::particleInfo(std::vector<std::vector<unsigned int>> &particl
 	}
 }
 
-void SimulatorBase::rigidBodyExport()
-{
-	std::string exportPath = FileSystem::normalizePath(m_outputPath + "/rigid_bodies");
-	std::string exportPathVTK = FileSystem::normalizePath(m_outputPath + "/vtk");
-	if (m_enableRigidBodyExport)
-	{
-		FileSystem::makeDirs(exportPath);
-		writeRigidBodiesBIN(exportPath);
-	}
-	if (m_enableRigidBodyVTKExport)
-	{
-		FileSystem::makeDirs(exportPathVTK);
-		writeRigidBodiesVTK(exportPathVTK);
-	}
-}
-
-void SimulatorBase::particleExport()
-{	
-	std::string partioExportPath = FileSystem::normalizePath(m_outputPath + "/partio");
-	std::string vtkExportPath = FileSystem::normalizePath(m_outputPath + "/vtk");
-	if (m_enablePartioExport)
-		FileSystem::makeDirs(partioExportPath);
-	if (m_enableVTKExport)
-		FileSystem::makeDirs(vtkExportPath);
-
-	Simulation *sim = Simulation::getCurrent();
-	for (unsigned int i = 0; i < sim->numberOfFluidModels(); i++)
-	{
-		FluidModel *model = sim->getFluidModel(i);
-		std::string fileName = "ParticleData";
-		fileName = fileName + "_" + model->getId() + "_" + std::to_string(m_frameCounter);
-
-		if (m_enablePartioExport)
-		{
-			std::string exportFileName = FileSystem::normalizePath(partioExportPath + "/" + fileName);
-			writeParticlesPartio(exportFileName + ".bgeo", model);
-		}
-		if (m_enableVTKExport)
-		{
-			std::string exportFileName = FileSystem::normalizePath(vtkExportPath + "/" + fileName);
-			writeParticlesVTK(exportFileName + ".vtk", model);
-		}
-	}
-}
-
-
-void SimulatorBase::writeParticlesPartio(const std::string &fileName, FluidModel *model)
-{
-	Partio::ParticlesDataMutable& particleData = *Partio::create();
-	Partio::ParticleAttribute posAttr = particleData.addAttribute("position", Partio::VECTOR, 3);
-	Partio::ParticleAttribute idAttr = particleData.addAttribute("id", Partio::INT, 1);
-
-	// add attributes
-	std::vector<std::string> attributes;
-	StringTools::tokenize(m_particleAttributes, attributes, ";");
-
- 	std::map<unsigned int, int> attrMap;
- 	std::map<unsigned int, Partio::ParticleAttribute> partioAttrMap;
- 	for (unsigned int i = 0; i < attributes.size(); i++)
- 	{
- 		// position is exported anyway
-		if (attributes[i] == "position")
-		{
-			attrMap[i] = -1;
-			continue;
-		}
- 
- 		bool found = false;
- 		for (unsigned int j = 0; j < model->numberOfFields(); j++)
- 		{
- 			const FieldDescription &field = model->getField(j);
- 			if (field.name == attributes[i])
- 			{
- 				found = true;
- 				if (field.type == Scalar)
- 				{
- 					attrMap[i] = j;
- 					partioAttrMap[i] = particleData.addAttribute(attributes[i].c_str(), Partio::FLOAT, 1);
- 				}
-				else if (field.type == UInt)
-				{
-					attrMap[i] = j;
-					partioAttrMap[i] = particleData.addAttribute(attributes[i].c_str(), Partio::INT, 1);
-				}
- 				else if (field.type == Vector3)
- 				{
- 					attrMap[i] = j;
- 					partioAttrMap[i] = particleData.addAttribute(attributes[i].c_str(), Partio::VECTOR, 3);
- 				}
- 				else
- 				{
- 					attrMap[i] = -1;
- 					LOG_WARN << "Only scalar and vector fields are currently supported by the partio exporter.";
- 				}
- 				break;
- 			}
- 		}
-		if (!found)
-		{
-			attrMap[i] = -1;
-			LOG_WARN << "Unknown field cannot be exported in partio file: " << attributes[i];
-		}
- 	}
-
-	const unsigned int numParticles = model->numActiveParticles();
-
-	for (unsigned int i = 0; i < numParticles; i++)
-	{
-		Partio::ParticleIndex index = particleData.addParticle();
-		float* pos = particleData.dataWrite<float>(posAttr, index);
-		int* id = particleData.dataWrite<int>(idAttr, index);
-
-		const Vector3r &x = model->getPosition(i);
-		pos[0] = (float)x[0];
-		pos[1] = (float)x[1];
-		pos[2] = (float)x[2];
-	
-		id[0] = model->getParticleId(i);
-
- 		for (unsigned int j = 0; j < attributes.size(); j++)
- 		{
- 			const int fieldIndex = attrMap[j];
- 			if (fieldIndex != -1)
- 			{
- 				const FieldDescription &field = model->getField(fieldIndex);
- 				if (field.type == FieldType::Scalar)
- 				{
- 					float* val = particleData.dataWrite<float>(partioAttrMap[j], index);
- 					*val = (float) *((Real*) field.getFct(i));
- 				}
-				else if (field.type == FieldType::UInt)
-				{
-					int* val = particleData.dataWrite<int>(partioAttrMap[j], index);
-					*val = (int) *((unsigned int*)field.getFct(i));
-				}
- 				else if (field.type == FieldType::Vector3)
- 				{
- 					float* val = particleData.dataWrite<float>(partioAttrMap[j], index);
-					Eigen::Map<Vector3r> vec((Real*) field.getFct(i));
- 					val[0] = (float)vec[0];
- 					val[1] = (float)vec[1];
- 					val[2] = (float)vec[2];
- 				}
- 			}
- 		}
-	}
-
-	Partio::write(fileName.c_str(), particleData, true);
-	particleData.release();
-}
-
-void SPH::SimulatorBase::writeParticlesVTK(const std::string &fileName, FluidModel *model)
-{
-	const unsigned int numParticles = model->numActiveParticles();
-	if (0 == numParticles)
-		return;
-
-#ifdef USE_DOUBLE
-	const char * real_str = " double\n";
-#else 
-	const char * real_str = " float\n";
-#endif
-
-	// Open the file
-	std::ofstream outfile{ fileName, std::ios::binary };
-	if (!outfile.is_open()) 
-	{
-		LOG_WARN << "Cannot open a file to save VTK particles.";
-		return;
-	}
-
-	outfile << "# vtk DataFile Version 4.1\n";
-	outfile << "SPlisHSPlasH particle data\n"; // title of the data set, (any string up to 256 characters+\n)
-	outfile << "BINARY\n";
-	outfile << "DATASET UNSTRUCTURED_GRID\n";
-
-	// add attributes
-	std::vector<std::string> attributes;
-	StringTools::tokenize(m_particleAttributes, attributes, ";");
-
-	//////////////////////////////////////////////////////////////////////////
-	// positions and ids exported anyways
-	attributes.erase(
-		std::remove_if(attributes.begin(), attributes.end(), [](const std::string&s) { return (s == "position" || s == "id"); }),
-		attributes.end());
-
-	//////////////////////////////////////////////////////////////////////////
-	// export position attribute as POINTS
-	{
-		std::vector<Vector3r> positions;
-		positions.reserve(numParticles);
-		for (unsigned int i = 0u; i < numParticles; i++)
-			positions.emplace_back(model->getPosition(i));
-		// swap endianess
-		for (unsigned int i = 0; i < numParticles; i++)
-			for (unsigned int c = 0; c < 3; c++)
-				swapByteOrder(&positions[i][c]);
-		// export to vtk
-		outfile << "POINTS " << numParticles << real_str;
-		outfile.write(reinterpret_cast<char*>(positions[0].data()), 3 * numParticles * sizeof(Real));
-		outfile << "\n";
-	}
-
-	//////////////////////////////////////////////////////////////////////////
-	// export particle IDs as CELLS
-	{
-		std::vector<Eigen::Vector2i> cells;
-		cells.reserve(numParticles);
-		unsigned int nodes_per_cell_swapped = 1;
-		swapByteOrder(&nodes_per_cell_swapped);
-		for (unsigned int i = 0u; i < numParticles; i++)
-		{
-			unsigned int idSwapped = model->getParticleId(i);
-			swapByteOrder(&idSwapped);
-			cells.emplace_back(nodes_per_cell_swapped, idSwapped);
-		}
-
-		// particles are cells with one element and the index of the particle
-		outfile << "CELLS " << numParticles << " " << 2 * numParticles << "\n";
-		outfile.write(reinterpret_cast<char*>(cells[0].data()), 2 * numParticles * sizeof(unsigned int));
-		outfile << "\n";
-	}
-	//////////////////////////////////////////////////////////////////////////
-	// export cell types
-	{
-		// the type of a particle cell is always 1
-		std::vector<int> cellTypes;
-		int cellTypeSwapped = 1;
-		swapByteOrder(&cellTypeSwapped);
-		cellTypes.resize(numParticles, cellTypeSwapped);
-		outfile << "CELL_TYPES " << numParticles << "\n";
-		outfile.write(reinterpret_cast<char*>(cellTypes.data()), numParticles * sizeof(int));
-		outfile << "\n";
-	}
-
-	//////////////////////////////////////////////////////////////////////////
-	// write additional attributes as per-particle data
-	{
-		outfile << "POINT_DATA " << numParticles << "\n";
-		// write IDs
-		outfile << "SCALARS id unsigned_int 1\n";
-		outfile << "LOOKUP_TABLE id_table\n";
-		// copy data
-		std::vector<unsigned int> attrData;
-		attrData.reserve(numParticles);
-		for (unsigned int i = 0u; i < numParticles; i++)
-			attrData.emplace_back(model->getParticleId(i));
-		// swap endianess
-		for (unsigned int i = 0; i < numParticles; i++)
-			swapByteOrder(&attrData[i]);
-		// export to vtk
-		outfile.write(reinterpret_cast<char*>(attrData.data()), numParticles * sizeof(unsigned int));
-		outfile << "\n";
-	}
-
-	//////////////////////////////////////////////////////////////////////////
-	// per point fields (all attributes except for positions)
-	const auto numFields = attributes.size();
-	outfile << "FIELD FieldData " << std::to_string(numFields) << "\n";
-
-	// iterate over attributes
-	for (const std::string & a : attributes)
-	{
-		const FieldDescription & field = model->getField(a);
-
-		std::string attrNameVTK;
-		std::regex_replace(std::back_inserter(attrNameVTK), a.begin(), a.end(), std::regex("\\s+"), "_");
-
-		if (field.type == FieldType::Scalar)
-		{
-			// write header information
-			outfile << attrNameVTK << " 1 " << numParticles << real_str;
-
-			// copy data
-			std::vector<Real> attrData;
-			attrData.reserve(numParticles);
-			for (unsigned int i = 0u; i < numParticles; i++)
-				attrData.emplace_back(*((Real*) field.getFct(i)));
-			// swap endianess
-			for (unsigned int i = 0; i < numParticles; i++)
-				swapByteOrder(&attrData[i]);
-			// export to vtk
-			outfile.write(reinterpret_cast<char*>(attrData.data()), numParticles * sizeof(Real));
-		}
-		else if (field.type == FieldType::Vector3)
-		{
-			// write header information
-			outfile << attrNameVTK << " 3 " << numParticles << real_str;
-
-			// copy from partio data
-			std::vector<Vector3r> attrData;
-			attrData.reserve(numParticles);
-			for (unsigned int i = 0u; i < numParticles; i++)
-				attrData.emplace_back((Real*) field.getFct(i));
-			// swap endianess
-			for (unsigned int i = 0; i < numParticles; i++)
-				for (unsigned int c = 0; c < 3; c++)
-					swapByteOrder(&attrData[i][c]);
-			// export to vtk
-			outfile.write(reinterpret_cast<char*>(attrData[0].data()), 3 * numParticles * sizeof(Real));
-		}
-		// TODO support other field types
-		else
-		{
-			LOG_WARN << "Skipping attribute " << a << ", because it is of unsupported type\n";
-			continue;
-		}
-		// end of block
-		outfile << "\n";
-	}
-	outfile.close();
-}
-
-void SimulatorBase::writeRigidBodiesBIN(const std::string &exportPath)
-{
-	std::string fileName = "rb_data_";
-	fileName = fileName + std::to_string(m_frameCounter) + ".bin";
-	std::string exportFileName = FileSystem::normalizePath(exportPath + "/" + fileName);
-
-	Simulation *sim = Simulation::getCurrent();
-	const unsigned int nBoundaryModels = sim->numberOfBoundaryModels();
-
-	std::string scene_path = FileSystem::getFilePath(getSceneFile());
-
-	// check if we have a static model
-	bool isStatic = true;
-	for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
-	{
-		BoundaryModel *bm = sim->getBoundaryModel(i);
-		if (bm->getRigidBodyObject()->isDynamic())
-		{
-			isStatic = false;
-			break;
-		}
-	}
-
-	BinaryFileWriter binWriter;
-	if (m_isFirstFrame || !isStatic)
-		binWriter.openFile(exportFileName.c_str());
-
-	if (m_isFirstFrame)
-	{
-		binWriter.write(nBoundaryModels);
-
-		for (unsigned int i = 0; i < m_scene.boundaryModels.size(); i++)
-		{
-			std::string meshFileName = m_scene.boundaryModels[i]->meshFile;
-			if (FileSystem::isRelativePath(meshFileName))
-				meshFileName = FileSystem::normalizePath(scene_path + "/" + meshFileName);
-
-			const string fileName = Utilities::FileSystem::getFileNameWithExt(meshFileName);
-			binWriter.write(fileName);
-			Eigen::Vector3f s = m_scene.boundaryModels[i]->scale.template cast<float>();
-			binWriter.writeMatrix(s);
-			std::string targetFilePath = exportPath + "/" + fileName;
-			if (!Utilities::FileSystem::fileExists(targetFilePath))
-			{
-				Utilities::FileSystem::copyFile(meshFileName, targetFilePath);
-			}
-			binWriter.write((char)m_scene.boundaryModels[i]->isWall);
-			binWriter.writeMatrix(m_scene.boundaryModels[i]->color);
-		}
-	}
-
-	if (m_isFirstFrame || !isStatic)
-	{
-		for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
-		{
-			BoundaryModel *bm = sim->getBoundaryModel(i);
-			const Vector3r &x = bm->getRigidBodyObject()->getWorldSpacePosition();
-			const Eigen::Vector3f x_f = x.template cast<float>();
-			binWriter.writeMatrix(x_f);
-
-			const Matrix3r &R = bm->getRigidBodyObject()->getWorldSpaceRotation();
-			//const Eigen::Matrix3f RT = R.transpose().template cast<float>();
-			binWriter.writeMatrix(R);
-		}
-		binWriter.closeFile();
-	}
-
-	m_isFirstFrame = false;
-}
-
-void SimulatorBase::writeRigidBodiesVTK(const std::string &exportPath)
-{
-	Simulation *sim = Simulation::getCurrent();
-	const unsigned int nBoundaryModels = sim->numberOfBoundaryModels();
-
-	// check if we have a static model
-	bool isStatic = true;
-	for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
-	{
-		BoundaryModel *bm = sim->getBoundaryModel(i);
-		if (bm->getRigidBodyObject()->isDynamic())
-		{
-			isStatic = false;
-			break;
-		}
-	}
-
-#ifdef USE_DOUBLE
-	const char * real_str = " double\n";
-#else 
-	const char * real_str = " float\n";
-#endif
-
-	if (m_isFirstFrameVTK || !isStatic)
-	{
-		for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
-		{
-			std::string fileName = "rb_data_";
-			fileName = fileName + std::to_string(i) + "_" + std::to_string(m_frameCounter) + ".vtk";
-			std::string exportFileName = FileSystem::normalizePath(exportPath + "/" + fileName);
-
-			// Open the file
-			std::ofstream outfile(exportFileName, std::ios::binary);
-			if (!outfile)
-			{
-				LOG_WARN << "Cannot open a file to save VTK mesh.";
-				return;
-			}
-
-			// Header
-			outfile << "# vtk DataFile Version 4.2\n";
-			outfile << "SPlisHSPlasH mesh data\n";
-			outfile << "BINARY\n";
-			outfile << "DATASET UNSTRUCTURED_GRID\n";
-
-			BoundaryModel *bm = sim->getBoundaryModel(i);
-			const std::vector<Vector3r> &vertices = bm->getRigidBodyObject()->getVertices();
-			const std::vector<unsigned int> &faces = bm->getRigidBodyObject()->getFaces();
-			int n_vertices = (int)vertices.size();
-			int n_triangles = (int)faces.size() / 3;
-
-			// Vertices
-			{
-				std::vector<Vector3r> positions;
-				positions.reserve(n_vertices);
-				for (int j = 0u; j < n_vertices; j++)
-				{
-					Vector3r x = vertices[j];
-					swapByteOrder(&x[0]);
-					swapByteOrder(&x[1]);
-					swapByteOrder(&x[2]);
-					positions.emplace_back(x);
-				}
-				// export to vtk
-				outfile << "POINTS " << n_vertices << real_str;
-				outfile.write(reinterpret_cast<char*>(positions[0].data()), 3 * n_vertices * sizeof(Real));
-				outfile << "\n";
-			}
-
-			// Connectivity
-			{
-				std::vector<int> connectivity_to_write;
-				connectivity_to_write.reserve(4 * n_triangles);
-				for (int tri_i = 0; tri_i < n_triangles; tri_i++)
-				{
-					int val = 3;
-					swapByteOrder(&val);
-					connectivity_to_write.push_back(val);
-					val = faces[3 * tri_i + 0];
-					swapByteOrder(&val);
-					connectivity_to_write.push_back(val);
-					val = faces[3 * tri_i + 1];
-					swapByteOrder(&val);
-					connectivity_to_write.push_back(val);
-					val = faces[3 * tri_i + 2];
-					swapByteOrder(&val);
-					connectivity_to_write.push_back(val);
-				}
-				// export to vtk
-				outfile << "CELLS " << n_triangles << " " << 4 * n_triangles << "\n";
-				outfile.write(reinterpret_cast<char*>(&connectivity_to_write[0]), connectivity_to_write.size() * sizeof(int));
-				outfile << "\n";
-			}
-
-			// Cell types
-			{
-				outfile << "CELL_TYPES " << n_triangles << "\n";
-				int cell_type_swapped = 5;
-				swapByteOrder(&cell_type_swapped);
-				std::vector<int> cell_type_arr(n_triangles, cell_type_swapped);
-				outfile.write(reinterpret_cast<char*>(&cell_type_arr[0]), cell_type_arr.size() * sizeof(int));
-				outfile << "\n";
-			}
-			outfile.close();
-		}
-	}
-
-	m_isFirstFrameVTK = false;
-}
-
 void SimulatorBase::step()
 {
 	if (TimeManager::getCurrent()->getTime() >= m_nextFrameTime)
 	{
 		m_nextFrameTime += static_cast<Real>(1.0) / m_framesPerSecond;
-		if (m_enablePartioExport || m_enableVTKExport)
-			particleExport();
-		if (m_enableRigidBodyExport || m_enableRigidBodyVTKExport)
-			rigidBodyExport();
+
+		for (size_t i = 0; i < m_particleExporters.size(); i++)
+		{
+			m_particleExporters[i].m_exporter->step(m_frameCounter);
+		}
+		for (size_t i = 0; i < m_rbExporters.size(); i++)
+			m_rbExporters[i].m_exporter->step(m_frameCounter);
+
 		m_frameCounter++;
 	}
 	if (TimeManager::getCurrent()->getTime() >= m_nextFrameTimeState)
@@ -1574,7 +1373,8 @@ void SimulatorBase::step()
 void SimulatorBase::updateBoundaryParticles(const bool forceUpdate = false)
 {
 	Simulation *sim = Simulation::getCurrent();
-	SceneLoader::Scene &scene = getScene();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+
 	const unsigned int nObjects = sim->numberOfBoundaryModels();
 	for (unsigned int i = 0; i < nObjects; i++)
 	{
@@ -1606,7 +1406,8 @@ void SimulatorBase::updateBoundaryParticles(const bool forceUpdate = false)
 void SPH::SimulatorBase::updateDMVelocity()
 {
 	Simulation *sim = Simulation::getCurrent();
-	SceneLoader::Scene &scene = getScene();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+
 	const unsigned int nObjects = sim->numberOfBoundaryModels();
 	for (unsigned int i = 0; i < nObjects; i++)
 	{
@@ -1625,7 +1426,7 @@ void SPH::SimulatorBase::updateDMVelocity()
 void SPH::SimulatorBase::updateVMVelocity()
 {
 	Simulation *sim = Simulation::getCurrent();
-	SceneLoader::Scene &scene = getScene();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 	const unsigned int nObjects = sim->numberOfBoundaryModels();
 	for (unsigned int i = 0; i < nObjects; i++)
 	{
@@ -1650,21 +1451,31 @@ std::string SimulatorBase::real2String(const Real r)
 	return str;
 }
 
-void SPH::SimulatorBase::saveState()
+void SPH::SimulatorBase::saveState(const std::string& stateFile)
 {
-	std::string stateFilePath = FileSystem::normalizePath(m_outputPath + "/state");
+	std::string stateFilePath; 
+	std::string exportFileName;
+	const Real time = TimeManager::getCurrent()->getTime();
+	const std::string timeStr = real2String(time);
+	if (stateFile == "")
+	{
+		stateFilePath = FileSystem::normalizePath(m_outputPath + "/state");
+		exportFileName = FileSystem::normalizePath(stateFilePath + "/state_" + timeStr);
+	}
+	else
+	{
+		stateFilePath = FileSystem::getFilePath(stateFile);
+		exportFileName = FileSystem::normalizePath(stateFilePath + "/" + FileSystem::getFileName(stateFile));
+	}
 	FileSystem::makeDirs(stateFilePath);
 
-	string md5Str = FileSystem::getFileMD5(m_sceneFile);
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	string md5Str = FileSystem::getFileMD5(sceneFile);
 
 	Simulation *sim = Simulation::getCurrent();
 
-	const Real time = TimeManager::getCurrent()->getTime();
-	const std::string timeStr = real2String(time);
-
-	// Save additional data
+		// Save additional data
 	BinaryFileWriter binWriter;
-	std::string exportFileName = FileSystem::normalizePath(stateFilePath + "/state_" + timeStr);
 	binWriter.openFile(exportFileName + ".bin");
 	binWriter.write(md5Str);
 
@@ -1672,6 +1483,7 @@ void SPH::SimulatorBase::saveState()
 	binWriter.write(m_nextFrameTimeState);
 	binWriter.write(m_frameCounter);
 	binWriter.write(m_isFirstFrame);
+	binWriter.write(m_isFirstFrameVTK);
 	
 	writeParameterState(binWriter);
 	TimeManager::getCurrent()->saveState(binWriter);
@@ -1695,11 +1507,11 @@ void SPH::SimulatorBase::saveState()
 		for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
 		{
 			BoundaryModel *model = sim->getBoundaryModel(i);
-			std::string fileName = "state_boundary";
+			std::string fileName = "boundary";
 			fileName = fileName + "_" + to_string(i); // +"_" + std::to_string(m_frameCounter);
 
 			// Save particle data
-			std::string expFileName = FileSystem::normalizePath(stateFilePath + "/" + fileName);
+			std::string expFileName = FileSystem::normalizePath(exportFileName + "_" + fileName);
 			writeBoundaryState(expFileName + ".bgeo", model);
 		}
 		m_firstState = false;
@@ -1736,7 +1548,8 @@ void SPH::SimulatorBase::loadStateDialog()
 void SPH::SimulatorBase::loadState(const std::string &stateFile)
 {
 	Simulation *sim = Simulation::getCurrent();
-	string md5Str = FileSystem::getFileMD5(m_sceneFile);
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	string md5Str = FileSystem::getFileMD5(sceneFile);
 
 	// Load additional data
 	BinaryFileReader binReader;
@@ -1751,6 +1564,7 @@ void SPH::SimulatorBase::loadState(const std::string &stateFile)
 	binReader.read(m_nextFrameTimeState);
 	binReader.read(m_frameCounter);
 	binReader.read(m_isFirstFrame);
+	binReader.read(m_isFirstFrameVTK);
 
 	readParameterState(binReader);
 	if (md5Str != md5StrState)
@@ -1776,11 +1590,11 @@ void SPH::SimulatorBase::loadState(const std::string &stateFile)
 	for (unsigned int i = 0; i < sim->numberOfBoundaryModels(); i++)
 	{
 		BoundaryModel *model = sim->getBoundaryModel(i);
-		std::string fileName = "state_boundary";
+		std::string fileName = "boundary";
 		fileName = fileName + "_" + to_string(i); // +"_" + std::to_string(m_frameCounter);
 
 		// Save particle data
-		std::string impFileName = FileSystem::normalizePath(importFilePath + "/" + fileName);
+		std::string impFileName = FileSystem::normalizePath(importFilePath + "/" + importFileName + "_" + fileName);
 		readBoundaryState(impFileName + ".bgeo", model);
 	}
 
@@ -1820,7 +1634,7 @@ void SPH::SimulatorBase::loadState(const std::string &stateFile)
 	}
 	binReader.closeFile();
 
-	sim->performNeighborhoodSearchSort();
+	//sim->performNeighborhoodSearchSort();
 }
 
 void SimulatorBase::writeParameterState(BinaryFileWriter &binWriter)
@@ -1828,6 +1642,9 @@ void SimulatorBase::writeParameterState(BinaryFileWriter &binWriter)
 	writeParameterObjectState(binWriter, this);
 	writeParameterObjectState(binWriter, Simulation::getCurrent());
 	writeParameterObjectState(binWriter, Simulation::getCurrent()->getTimeStep());
+#ifdef USE_DEBUG_TOOLS
+	writeParameterObjectState(binWriter, Simulation::getCurrent()->getDebugTools());
+#endif
 
 	Simulation *sim = Simulation::getCurrent();
 	for (unsigned int i = 0; i < sim->numberOfFluidModels(); i++)
@@ -1891,6 +1708,10 @@ void SimulatorBase::readParameterState(BinaryFileReader &binReader)
 	readParameterObjectState(binReader, this);
  	readParameterObjectState(binReader, Simulation::getCurrent());
  	readParameterObjectState(binReader, Simulation::getCurrent()->getTimeStep());
+#ifdef USE_DEBUG_TOOLS
+	readParameterObjectState(binReader, Simulation::getCurrent()->getDebugTools());
+#endif
+
  
  	Simulation *sim = Simulation::getCurrent();
  	for (unsigned int i = 0; i < sim->numberOfFluidModels(); i++)
@@ -2260,10 +2081,11 @@ void SimulatorBase::readBoundaryState(const std::string &fileName, BoundaryModel
 void SimulatorBase::initDensityMap(std::vector<Vector3r> &x, std::vector<unsigned int> &faces, const Utilities::SceneLoader::BoundaryData *boundaryData, const bool md5, const bool isDynamic, BoundaryModel_Koschier2017 *boundaryModel)
 {
 	Simulation *sim = Simulation::getCurrent();
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 	const Real supportRadius = sim->getSupportRadius();
-	std::string scene_path = FileSystem::getFilePath(getSceneFile());
-	std::string scene_file_name = FileSystem::getFileName(getSceneFile());
-	SceneLoader::Scene &scene = getScene();
+	std::string scene_path = FileSystem::getFilePath(sceneFile);
+	std::string scene_file_name = FileSystem::getFileName(sceneFile);
 	const bool useCache = getUseParticleCaching();
 	Discregrid::CubicLagrangeDiscreteGrid *densityMap;
 
@@ -2288,7 +2110,7 @@ void SimulatorBase::initDensityMap(std::vector<Vector3r> &x, std::vector<unsigne
 
 	Eigen::Matrix<unsigned int, 3, 1> resolutionSDF = boundaryData->mapResolution;
 	const string scaleStr = "s" + real2String(boundaryData->scale[0]) + "_" + real2String(boundaryData->scale[1]) + "_" + real2String(boundaryData->scale[2]);
-	const string resStr = "r" + real2String(resolutionSDF[0]) + "_" + real2String(resolutionSDF[1]) + "_" + real2String(resolutionSDF[2]);
+	const string resStr = "r" + to_string(resolutionSDF[0]) + "_" + to_string(resolutionSDF[1]) + "_" + to_string(resolutionSDF[2]);
 	const string invertStr = "i" + to_string((int)boundaryData->mapInvert);
 	const string thicknessStr = "t" + real2String(boundaryData->mapThickness);
 	const string kernelStr = "k" + to_string(sim->getKernel());
@@ -2415,7 +2237,7 @@ void SimulatorBase::initDensityMap(std::vector<Vector3r> &x, std::vector<unsigne
 				return false;
 			}
 
-			return -6.0 * supportRadius < dist + cell_diag && dist - cell_diag < 2.0 * supportRadius;
+			return fabs(dist) < 2.5 * supportRadius;
 		});
 		STOP_TIMING_PRINT;
 
@@ -2423,9 +2245,15 @@ void SimulatorBase::initDensityMap(std::vector<Vector3r> &x, std::vector<unsigne
 		if (!no_reduction)
 		{
 			std::cout << "Reduce discrete fields...";
-			densityMap->reduceField(0u, [&](Eigen::Vector3d const &, double v)->double
+			densityMap->reduceField(0u, [&](const Eigen::Vector3d &, double v)
 			{
-				return 0.0 <= v && v <= 3.0;
+				return fabs(v) < 2.5 * supportRadius;
+			});
+			densityMap->reduceField(1u, [&](const Eigen::Vector3d &, double v)->double
+			{
+				if (v == std::numeric_limits<double>::max())
+					return false;
+				return true;
 			});
 			std::cout << "DONE" << std::endl;
 		}
@@ -2444,10 +2272,11 @@ void SimulatorBase::initDensityMap(std::vector<Vector3r> &x, std::vector<unsigne
 void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned int> &faces, const Utilities::SceneLoader::BoundaryData *boundaryData, const bool md5, const bool isDynamic, BoundaryModel_Bender2019 *boundaryModel)
 {
 	Simulation *sim = Simulation::getCurrent();
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
 	const Real supportRadius = sim->getSupportRadius();
-	std::string scene_path = FileSystem::getFilePath(getSceneFile());
-	std::string scene_file_name = FileSystem::getFileName(getSceneFile());
-	SceneLoader::Scene &scene = getScene();
+	std::string scene_path = FileSystem::getFilePath(sceneFile);
+	std::string scene_file_name = FileSystem::getFileName(sceneFile);
 	const bool useCache = getUseParticleCaching();
 	Discregrid::CubicLagrangeDiscreteGrid *volumeMap;
 
@@ -2471,7 +2300,7 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 
 	Eigen::Matrix<unsigned int, 3, 1> resolutionSDF = boundaryData->mapResolution;
 	const string scaleStr = "s" + real2String(boundaryData->scale[0]) + "_" + real2String(boundaryData->scale[1]) + "_" + real2String(boundaryData->scale[2]);
-	const string resStr = "r" + real2String(resolutionSDF[0]) + "_" + real2String(resolutionSDF[1]) + "_" + real2String(resolutionSDF[2]);
+	const string resStr = "r" + to_string(resolutionSDF[0]) + "_" + to_string(resolutionSDF[1]) + "_" + to_string(resolutionSDF[2]);
 	const string invertStr = "i" + to_string((int)boundaryData->mapInvert);
 	const string thicknessStr = "t" + real2String(boundaryData->mapThickness);
 	string volumeMapFileName = "";
@@ -2554,7 +2383,7 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 		auto int_domain = Eigen::AlignedBox3d(Eigen::Vector3d::Constant(-supportRadius), Eigen::Vector3d::Constant(supportRadius));
 		Real factor = 1.0;
 		if (sim2D)
-			factor = 1.75;
+			factor = 1.0;
 		auto volume_func = [&](Eigen::Vector3d const& x)
 		{
 			auto dist = volumeMap->interpolate(0u, x);
@@ -2571,7 +2400,7 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 				auto dist = volumeMap->interpolate(0u, x + xi);
 
 				if (dist <= 0.0)
-					return 1.0 - 0.1 * dist / supportRadius;
+					return 1.0 - 0.001 * dist / supportRadius;
   				if (dist < 1.0 / factor * supportRadius)
   					return static_cast<double>(CubicKernel::W(factor * static_cast<Real>(dist)) / CubicKernel::W_zero());
  				return 0.0;
@@ -2579,9 +2408,9 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 
 			double res = 0.0;
 			if (sim2D)
-				res = 0.8 * SimpleQuadrature::integrate(integrand);
+				res = 1.2 * SimpleQuadrature::integrate(integrand);
 			else
-				res = 0.8 * GaussQuadrature::integrate(integrand, int_domain, 30);
+				res = 1.2 * GaussQuadrature::integrate(integrand, int_domain, 30);
 
 			return res;
 		};
@@ -2603,7 +2432,7 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 				return false;
 			}
 
-			return -6.0 * supportRadius < dist + cell_diag && dist - cell_diag < 2.0 * supportRadius;
+			return fabs(dist) < 4.0 * supportRadius;
 		});
 		STOP_TIMING_PRINT;
 
@@ -2611,9 +2440,15 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 		if (!no_reduction)
 		{
 			std::cout << "Reduce discrete fields...";
-			volumeMap->reduceField(0u, [&](Eigen::Vector3d const &, double v)->double
+			volumeMap->reduceField(0u, [&](const Eigen::Vector3d &, double v)
 			{
-				return 0.0 <= v && v <= 3.0;
+				return fabs(v) < 4.0 * supportRadius;
+			});
+			volumeMap->reduceField(1u, [&](const Eigen::Vector3d &, double v)->double
+			{
+				if (v == std::numeric_limits<double>::max())
+					return false;				
+				return true;
 			});
 			std::cout << "DONE" << std::endl;
 		}
@@ -2654,3 +2489,66 @@ void SimulatorBase::initVolumeMap(std::vector<Vector3r> &x, std::vector<unsigned
 		boundaryModel->setMaxDist(maxDist);
 	}
 }
+
+void SimulatorBase::determineMinMaxOfScalarField()
+{
+	Simulation* sim = Simulation::getCurrent();
+	const unsigned int nModels = sim->numberOfFluidModels();
+
+	for (unsigned int fluidModelIndex = 0; fluidModelIndex < nModels; fluidModelIndex++)
+	{
+		FluidModel* model = sim->getFluidModel(fluidModelIndex);
+		const std::string& colorFieldName = getColorField(fluidModelIndex);
+
+		const FieldDescription* field = nullptr;
+		field = &model->getField(colorFieldName);
+
+		Real minValue = REAL_MAX;
+		Real maxValue = REAL_MIN;
+		for (unsigned int i = 0u; i < model->numActiveParticles(); i++)
+		{
+			if (field->type == FieldType::Vector3)
+			{
+				Eigen::Map<Vector3r> vec((Real*)field->getFct(i));
+				const Real val = vec.norm();
+				minValue = std::min(minValue, val);
+				maxValue = std::max(maxValue, val);
+			}
+			else if (field->type == FieldType::Scalar)
+			{
+				minValue = std::min(minValue, static_cast<Real>(*(Real*)field->getFct(i)));
+				maxValue = std::max(maxValue, static_cast<Real>(*(Real*)field->getFct(i)));
+			}
+			else if (field->type == FieldType::UInt)
+			{
+				minValue = std::min(minValue, static_cast<Real>(*(unsigned int*)field->getFct(i)));
+				maxValue = std::max(maxValue, static_cast<Real>(*(unsigned int*)field->getFct(i)));
+			}
+			else if (field->type == FieldType::Matrix3)
+			{
+				Eigen::Map <Matrix3r> vec((Real*)field->getFct(i));
+				const Real val = vec.norm();
+				minValue = std::min(minValue, static_cast<Real>(val));
+				maxValue = std::max(maxValue, static_cast<Real>(val));
+			}
+			else if (field->type == FieldType::Vector6)
+			{
+				Eigen::Map<Vector6r> vec((Real*)field->getFct(i));
+				const Real val = vec.norm();
+				minValue = std::min(minValue, static_cast<Real>(val));
+				maxValue = std::max(maxValue, static_cast<Real>(val));
+			}
+			else if (field->type == FieldType::Matrix6)
+			{
+				Eigen::Map<Matrix6r> vec((Real*)field->getFct(i));
+				const Real val = vec.norm();
+				minValue = std::min(minValue, static_cast<Real>(val));
+				maxValue = std::max(maxValue, static_cast<Real>(val));
+			}
+		}
+		setRenderMinValue(fluidModelIndex, minValue);
+		setRenderMaxValue(fluidModelIndex, maxValue);
+	}
+	//updateScalarField();
+}
+

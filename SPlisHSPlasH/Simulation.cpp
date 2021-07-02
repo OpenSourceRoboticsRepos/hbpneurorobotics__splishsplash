@@ -13,6 +13,13 @@
 #include "BoundaryModel_Bender2019.h"
 #include "BoundaryModel_Koschier2017.h"
 
+#include "SPlisHSPlasH/Viscosity/Viscosity_Standard.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_XSPH.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_Bender2017.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_Peer2015.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_Peer2016.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_Takahashi2015.h"
+#include "SPlisHSPlasH/Viscosity/Viscosity_Weiler2018.h"
 
 
 using namespace SPH;
@@ -62,11 +69,11 @@ int Simulation::ENUM_BENDER2019 = -1;
 
 Simulation::Simulation () 
 {
-	m_cflMethod = 1;
+	m_cflMethod = 0;
 	m_cflFactor = 0.5;
 	m_cflMinTimeStepSize = 0.0001;
 	m_cflMaxTimeStepSize = 0.005;
-	m_gravitation = Vector3r(0.0, -9.81, 0.0);
+	m_gravitation = Vector3r(0.0, 0.0,-9.81);
 
 	m_kernelMethod = -1;
 	m_gradKernelMethod = -1;
@@ -85,6 +92,9 @@ Simulation::Simulation ()
 
 Simulation::~Simulation () 
 {
+#ifdef USE_DEBUG_TOOLS
+	delete m_debugTools;
+#endif
 	delete m_animationFieldSystem;
 	delete m_timeStep;
 	delete m_neighborhoodSearch;
@@ -124,6 +134,8 @@ void Simulation::init(const Real particleRadius, const bool sim2D)
 {
 	m_sim2D = sim2D;
 	initParameters();
+
+	registerNonpressureForces();
 
 	// init kernel
 	setParticleRadius(particleRadius);
@@ -583,6 +595,9 @@ void Simulation::performNeighborhoodSearchSort()
 		BoundaryModel *bm = getBoundaryModel(i);
 		bm->performNeighborhoodSearchSort();
 	}
+#ifdef USE_DEBUG_TOOLS
+	m_debugTools->performNeighborhoodSearchSort();
+#endif
 }
 
 void Simulation::setSimulationMethodChangedCallback(std::function<void()> const& callBackFct)
@@ -594,6 +609,9 @@ void Simulation::emittedParticles(FluidModel *model, const unsigned int startInd
 {
 	model->emittedParticles(startIndex);
 	m_timeStep->emittedParticles(model, startIndex);
+#ifdef USE_DEBUG_TOOLS
+	m_debugTools->emittedParticles(model, startIndex);
+#endif
 }
 
 void Simulation::emitParticles()
@@ -708,3 +726,4 @@ void SPH::Simulation::loadState(BinaryFileReader &binReader)
 		getBoundaryModel(i)->loadState(binReader);
 	m_timeStep->loadState(binReader);
 }
+

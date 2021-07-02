@@ -8,6 +8,7 @@
 #include "Simulator/PositionBasedDynamicsWrapper/PBDRigidBody.h"
 #include "SPlisHSPlasH/Emitter.h"
 #include "Simulator/GUI/Simulator_GUI_Base.h"
+#include "Simulator/SceneConfiguration.h"
 
 using namespace std;
 using namespace SPH;
@@ -26,7 +27,8 @@ PBDBoundarySimulator::~PBDBoundarySimulator()
 
 void PBDBoundarySimulator::init()
 {
-	if (m_base->getScene().sim2D)
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+	if (scene.sim2D)
 	{
 		LOG_ERR << "Dynamic boundaries are not supported in 2D simulations.";
 		exit(1);
@@ -55,10 +57,12 @@ void PBDBoundarySimulator::timeStep()
 
 void PBDBoundarySimulator::initBoundaryData()
 {
+	const std::string& sceneFile = SceneConfiguration::getCurrent()->getSceneFile();
+	const Utilities::SceneLoader::Scene& scene = SceneConfiguration::getCurrent()->getScene();
+
 	// create additional rigid body information for emitters
-	const SceneLoader::Scene &scene = m_base->getScene();
 	std::vector<PBDWrapper::RBData> additionalRBs;
-	const std::string scene_path = FileSystem::getFilePath(m_base->getSceneFile());
+	const std::string scene_path = FileSystem::getFilePath(sceneFile);
 	// the last boundary models are the ones that were added for the emitters
 	for (auto i = 0; i < scene.emitters.size(); i++)
 	{
@@ -66,24 +70,24 @@ void PBDBoundarySimulator::initBoundaryData()
 		PBDWrapper::RBData rb;
 		rb.x = ed->x;
 		rb.R = ed->rotation;
-		rb.scale = Emitter::getSize(ed->width, ed->height, ed->type);
+		rb.scale = Emitter::getSize(static_cast<Real>(ed->width), static_cast<Real>(ed->height), ed->type);
 		rb.restitution = 0.6;
 		rb.friction = 0.1;
 		if (ed->type == 0)
 		{
-			rb.objFile = FileSystem::normalizePath(m_base->getDataPath() + "/models/EmitterBox.obj");
+			rb.objFile = FileSystem::normalizePath(m_base->getExePath() + "/resources/emitter_boundary/EmitterBox.obj");
 			rb.collisionType = 2;
 		}
 		else if (ed->type == 1)
 		{
-			rb.objFile = FileSystem::normalizePath(m_base->getDataPath() + "/models/EmitterCylinder.obj");
+			rb.objFile = FileSystem::normalizePath(m_base->getExePath() + "/resources/emitter_boundary/EmitterCylinder.obj");
 			rb.collisionType = 5;
 		}
 		additionalRBs.push_back(rb);
 	}
-	m_pbdWrapper->readScene(m_base->getSceneFile(), additionalRBs);
+	m_pbdWrapper->readScene(sceneFile, additionalRBs);
 	
-	std::string scene_file_name = FileSystem::getFileName(m_base->getSceneFile());
+	std::string scene_file_name = FileSystem::getFileName(sceneFile);
 	const bool useCache = m_base->getUseParticleCaching();
 	Simulation *sim = Simulation::getCurrent();
 

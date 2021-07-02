@@ -3,12 +3,14 @@
 ################################################################################
 cmake_minimum_required(VERSION 3.1)
 
-project(SPlishSPlasH)
+project(SPlisHSPlasH)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/CMake" ${CMAKE_MODULE_PATH})
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
-
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(Common)
 if (NOT WIN32)
@@ -22,7 +24,8 @@ if (NOT ${CMAKE_BUILD_TYPE} STREQUAL "Debug")
 endif()
 
 set(TOPLEVEL_INCLUDE_DIR ${PROJECT_SOURCE_DIR})
-set(SPH_DATA_PATH "\"../data\"")
+
+option(USE_IMGUI "Use imgui instead of AntTweakBar"	ON)
 
 ################################################################################
 # foreign external libraries
@@ -33,14 +36,16 @@ add_subdirectory(extern/md5)
 add_subdirectory(extern/tinyexpr)
 if (NOT SPH_LIBS_ONLY)
 	add_subdirectory(extern/AntTweakBar)
-	add_subdirectory(extern/glew)
-	if(WIN32)
-		add_subdirectory(extern/freeglut)
-	endif()
+	add_subdirectory(extern/glfw)
+	add_subdirectory(extern/imgui)
+	if (USE_PYTHON_BINDINGS)
+		add_subdirectory(extern/pybind)
+	endif ()
 endif()
 
 ## Eigen3 is used by most of the libraries that follow
 find_package(Eigen3 REQUIRED)
+add_definitions(-DEIGEN_DISABLE_UNALIGNED_ARRAY_ASSERT)
 
 ################################################################################
 # own external libraries
@@ -61,4 +66,8 @@ if (NOT SPH_LIBS_ONLY)
 	add_subdirectory(Tools)
 	add_subdirectory(Simulator)
 	add_subdirectory(Tests)
+	add_subdirectory(GazeboFluidSimulator)
+	if (USE_PYTHON_BINDINGS)
+		add_subdirectory(pySPlisHSPlasH)
+	endif ()
 endif()
